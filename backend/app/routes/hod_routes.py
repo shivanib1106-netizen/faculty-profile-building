@@ -1,402 +1,356 @@
-from flask import Blueprint, jsonify, request
-from flask_jwt_extended import get_jwt_identity
+"""HOD department, verification and report routes."""
+from __future__ import annotations
 
-from app.extensions import db
-from app.models.academic_year import AcademicYear
-from app.models.activity import AcademicActivity
-from app.models.api_score import APICalculationHistory
-from app.models.department import Department
-from app.models.document import SupportingDocument
-from app.models.user import User
-from app.services.approval_service import ApprovalService
-from app.services.audit_service import AuditService
-from app.utils.decorators import get_current_authenticated_user, role_required
-from app.utils.validators import parse_int
+from bson import ObjectId
+from flask import Blueprint, jsonify, request, send_file
+from flask_jwt_extended import jwt_required
+
+from app.db import get_db
+from app.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from app.serializers import (
+    activity_dict,
+    experience_dict,
+    profile_dict,
+    qualification_dict,
+)
+from app.services.activity_service import apply_activity_filters, resolve_year
+from app.services.calculation_service import dashboard_score, get_settings
+from app.services.reports import build_department_report, render_pdf
+from app.utils.activity_log import notify, write_audit
+from app.utils.auth import current_user, lookup_department, role_required
+from app.utils.helpers import clean_str, now_utc, object_id_str
+from app.utils.responses import json_body, success
 
 hod_bp = Blueprint("hod", __name__, url_prefix="/api/hod")
 
+REPORT_TYPES = {"department-summary", "faculty-api", "verification"}
 
-def _department_for_request(user):
-    department_id = user.department_id
-    if user.role == "admin":
-        raw = request.args.get("department_id")
-        if raw:
-            parsed, error = parse_int(raw, "department_id", minimum=1)
-            if error:
-                return None, error
-            department_id = parsed
-    if not department_id:
-        return None, "No department is associated with this account."
-    department = db.session.get(Department, int(department_id))
+
+def _department_or_error(user):
+    if not user.get("department_id"):
+        raise ForbiddenError("Your HOD account is not linked to a department.")
+    department = lookup_department(user.get("department_id"))
     if not department:
-        return None, "Department not found."
-    return department, None
+        raise ForbiddenError("Your department could not be found.")
+    return department
+
+
+def _dept_faculty(department_id):
+    return list(
+        get_db()
+        .users.find({"role": "faculty", "department_id": department_id})
+        .sort([("name", 1)])
+    )
+
+
+def _dept_faculty_ids(department_id):
+    return [user["_id"] for user in _dept_faculty(department_id)]
+
+
+def _target_faculty(faculty_id, user):
+    db = get_db()
+    try:
+        faculty = db.users.find_one({"_id": ObjectId(str(faculty_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid faculty id.") from exc
+    if not faculty or faculty.get("role") != "faculty":
+        raise NotFoundError("Faculty member not found.")
+    if faculty.get("department_id") != user.get("department_id"):
+        raise ForbiddenError("This faculty member belongs to another department.")
+    return faculty
+
+
+@hod_bp.get("/summary")
+@jwt_required()
+@role_required("hod")
+def summary():
+    user = current_user()
+    department = _department_or_error(user)
+    db = get_db()
+    year = resolve_year(None, db)
+    faculty = _dept_faculty(department["_id"])
+    faculty_ids = [member["_id"] for member in faculty]
+    query = {"faculty_id": {"$in": faculty_ids}}
+    if year:
+        query["academic_year_id"] = year["_id"]
+    activities = list(db.activities.find(query).sort([("created_at", -1)])) if faculty_ids else []
+
+    def count(status):
+        return sum(1 for item in activities if item.get("status") == status)
+
+    recent = sorted(
+        [item for item in activities if item.get("status") in {"Pending", "Approved", "Rejected"}],
+        key=lambda item: item.get("submitted_at") or item.get("created_at") or now_utc(),
+        reverse=True,
+    )[:6]
+
+    overview = []
+    for member in faculty:
+        member_activities = [item for item in activities if item.get("faculty_id") == member["_id"]]
+        score = dashboard_score(member["_id"], year["_id"] if year else None, db)
+        overview.append(
+            {
+                "id": object_id_str(member["_id"]),
+                "name": member.get("name") or member.get("username"),
+                "employeeId": member.get("employee_id"),
+                "submitted": sum(
+                    1
+                    for item in member_activities
+                    if item.get("status") in {"Pending", "Approved", "Rejected"}
+                ),
+                "approved": sum(1 for item in member_activities if item.get("status") == "Approved"),
+                "pending": sum(1 for item in member_activities if item.get("status") == "Pending"),
+                "score": (score or {}).get("overallScore", {}).get("finalAccepted"),
+                "status": "Active" if member.get("is_active", True) else "Inactive",
+            }
+        )
+
+    return jsonify(
+        {
+            "departmentId": object_id_str(department["_id"]),
+            "departmentName": department.get("name"),
+            "academicYear": (year or {}).get("year_label"),
+            "totalFaculty": len(faculty),
+            "totalSubmitted": sum(
+                1 for item in activities if item.get("status") in {"Pending", "Approved", "Rejected"}
+            ),
+            "pendingVerification": count("Pending"),
+            "approvedActivities": count("Approved"),
+            "rejectedActivities": count("Rejected"),
+            "recentSubmissions": [activity_dict(item, db) for item in recent],
+            "facultyScoreOverview": overview,
+        }
+    )
 
 
 @hod_bp.get("/faculty")
-@role_required("hod", "admin")
-def get_department_faculty():
-    user = get_current_authenticated_user()
-    department, error = _department_for_request(user)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
+@jwt_required()
+@role_required("hod")
+def faculty_list():
+    user = current_user()
+    department = _department_or_error(user)
+    db = get_db()
+    year = resolve_year(None, db)
+    members = _dept_faculty(department["_id"])
+    query = {"faculty_id": {"$in": [member["_id"] for member in members]}}
+    if year:
+        query["academic_year_id"] = year["_id"]
+    activities = list(db.activities.find(query)) if members else []
 
-    faculty_users = (
-        User.query.filter_by(department_id=department.id, role="faculty")
-        .order_by(User.username.asc())
-        .all()
-    )
-    results = []
-    for faculty in faculty_users:
-        item = faculty.to_dict()
-        item["profile"] = (
-            faculty.faculty_profile.to_dict(include_relations=False)
-            if faculty.faculty_profile
-            else None
-        )
-        results.append(item)
-
-    return jsonify(
-        {
-            "success": True,
-            "department": department.to_dict(),
-            "count": len(results),
-            "faculty": results,
-        }
-    ), 200
-
-
-@hod_bp.get("/faculty/<int:faculty_id>/profile")
-@role_required("hod", "admin")
-def get_department_faculty_profile(faculty_id):
-    user = get_current_authenticated_user()
-    department, error = _department_for_request(user)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    target = db.session.get(User, faculty_id)
-    if not target or target.role != "faculty":
-        return jsonify({"success": False, "message": "Faculty user not found."}), 404
-
-    target_dept = target.department_id
-    if not target_dept and target.faculty_profile:
-        target_dept = target.faculty_profile.department_id
-
-    if user.role == "hod" and target_dept != department.id:
-        return jsonify(
-            {"success": False, "message": "Forbidden: faculty belongs to another department."}
-        ), 403
-
-    if not target.faculty_profile:
-        return jsonify(
-            {"success": False, "message": "Faculty profile has not been created yet."}
-        ), 404
-
-    return jsonify(
-        {
-            "success": True,
-            "faculty_id": target.id,
-            "username": target.username,
-            "email": target.email,
-            "profile": target.faculty_profile.to_dict(include_relations=True),
-        }
-    ), 200
-
-
-@hod_bp.get("/activities/pending")
-@role_required("hod", "admin")
-def get_pending_activities():
-    user = get_current_authenticated_user()
-    department, error = _department_for_request(user)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    query = (
-        AcademicActivity.query.join(User, AcademicActivity.faculty_id == User.id)
-        .filter(
-            AcademicActivity.status == "SUBMITTED",
-            User.department_id == department.id,
-        )
-    )
-    academic_year_id = request.args.get("academic_year_id")
-    if academic_year_id:
-        parsed, error = parse_int(academic_year_id, "academic_year_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        query = query.filter(AcademicActivity.academic_year_id == parsed)
-
-    activities = query.order_by(AcademicActivity.submitted_at.asc()).all()
-    return jsonify(
-        {
-            "success": True,
-            "count": len(activities),
-            "activities": [activity.to_dict(include_documents=True) for activity in activities],
-        }
-    ), 200
-
-
-@hod_bp.get("/activities/submitted")
-@role_required("hod", "admin")
-def get_submitted_activities():
-    """Alias with optional status filter for departmental review screens."""
-    user = get_current_authenticated_user()
-    department, error = _department_for_request(user)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    status = request.args.get("status", "SUBMITTED").upper().strip()
-    if status not in {"DRAFT", "SUBMITTED", "APPROVED", "REJECTED"}:
-        return jsonify({"success": False, "message": "Invalid status."}), 400
-
-    query = (
-        AcademicActivity.query.join(User, AcademicActivity.faculty_id == User.id)
-        .filter(User.department_id == department.id, AcademicActivity.status == status)
-    )
-    academic_year_id = request.args.get("academic_year_id")
-    if academic_year_id:
-        parsed, error = parse_int(academic_year_id, "academic_year_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        query = query.filter(AcademicActivity.academic_year_id == parsed)
-
-    activities = query.order_by(AcademicActivity.updated_at.desc()).all()
-    return jsonify(
-        {
-            "success": True,
-            "count": len(activities),
-            "activities": [activity.to_dict(include_documents=True) for activity in activities],
-        }
-    ), 200
-
-
-def _review(activity_id, forced_action=None):
-    user = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    action = forced_action or data.get("action") or data.get("status")
-    remarks = data.get("remarks")
-
-    if not action:
-        return jsonify(
+    payload = []
+    for member in members:
+        member_activities = [item for item in activities if item.get("faculty_id") == member["_id"]]
+        score = dashboard_score(member["_id"], year["_id"] if year else None, db)
+        payload.append(
             {
-                "success": False,
-                "message": "Field 'action' or 'status' (APPROVED or REJECTED) is required.",
+                "id": object_id_str(member["_id"]),
+                "name": member.get("name") or member.get("username"),
+                "employeeId": member.get("employee_id"),
+                "designation": member.get("designation"),
+                "email": member.get("email"),
+                "phone": member.get("phone"),
+                "status": "active" if member.get("is_active", True) else "inactive",
+                "totalActivities": len(member_activities),
+                "approvedActivities": sum(
+                    1 for item in member_activities if item.get("status") == "Approved"
+                ),
+                "pendingActivities": sum(
+                    1 for item in member_activities if item.get("status") == "Pending"
+                ),
+                "currentScore": (score or {}).get("overallScore", {}).get("finalAccepted"),
+                "department": department.get("name"),
             }
-        ), 400
-    if str(action).upper() == "REJECTED" and not (remarks or "").strip():
-        return jsonify(
-            {"success": False, "message": "Remarks are mandatory when rejecting an activity."}
-        ), 400
+        )
+    return jsonify(payload)
 
-    activity, error = ApprovalService.review_activity(
-        activity_id=activity_id,
-        reviewer_user=user,
-        action=action,
-        remarks=remarks,
+
+@hod_bp.get("/faculty/<faculty_id>")
+@jwt_required()
+@role_required("hod")
+def faculty_detail(faculty_id):
+    user = current_user()
+    department = _department_or_error(user)
+    faculty = _target_faculty(faculty_id, user)
+    db = get_db()
+    profile = db.faculty_profiles.find_one({"user_id": faculty["_id"]}) or {}
+    qualifications = list(db.qualifications.find({"user_id": faculty["_id"]}))
+    experience = list(db.teaching_experience.find({"user_id": faculty["_id"]}))
+    year = resolve_year(None, db)
+    query = {"faculty_id": faculty["_id"]}
+    if year:
+        query["academic_year_id"] = year["_id"]
+    activities = list(db.activities.find(query).sort([("created_at", -1)]))
+    counts = {"Draft": 0, "Pending": 0, "Approved": 0, "Rejected": 0}
+    for activity in activities:
+        counts[activity.get("status", "Draft")] = counts.get(activity.get("status", "Draft"), 0) + 1
+    score = dashboard_score(faculty["_id"], year["_id"] if year else None, db)
+
+    data = profile_dict(
+        profile,
+        faculty,
+        department=department,
+        qualifications=qualifications,
+        experience=experience,
     )
-    if error:
-        status_code = 404 if "not found" in error.lower() else 400
-        if "Forbidden" in error:
-            status_code = 403
-        return jsonify({"success": False, "message": error}), status_code
-
-    act_dict = activity.to_dict()
+    completion_checks = [
+        bool(profile.get("date_of_birth")),
+        bool(profile.get("contact_number")),
+        bool(profile.get("address")),
+        bool(profile.get("date_of_joining")),
+        bool(profile.get("research_interests")),
+        bool(qualifications),
+        bool(experience),
+        bool(activities),
+    ]
     return jsonify(
         {
-            "success": True,
-            "message": f"Activity {str(action).lower()} successfully.",
-            "activity": act_dict,
-            "data": act_dict,
+            "profile": data["personalInfo"],
+            "qualifications": [qualification_dict(item) for item in qualifications],
+            "experience": [experience_dict(item) for item in experience],
+            "stats": {
+                "totalActivities": len(activities),
+                "approved": counts.get("Approved", 0),
+                "pending": counts.get("Pending", 0),
+                "rejected": counts.get("Rejected", 0),
+                "draft": counts.get("Draft", 0),
+                "totalSubmitted": counts.get("Pending", 0)
+                + counts.get("Approved", 0)
+                + counts.get("Rejected", 0),
+            },
+            "apiScore": score,
+            "completionPercentage": round(
+                sum(1 for check in completion_checks if check)
+                / len(completion_checks)
+                * 100
+            ),
+            "activities": [activity_dict(item, db) for item in activities],
         }
-    ), 200
+    )
 
 
-@hod_bp.post("/activities/<int:activity_id>/verify")
-@role_required("hod", "admin")
+@hod_bp.get("/faculty/<faculty_id>/scores")
+@jwt_required()
+@role_required("hod")
+def faculty_scores(faculty_id):
+    user = current_user()
+    _department_or_error(user)
+    faculty = _target_faculty(faculty_id, user)
+    from app.routes.score_routes import score_for_faculty
+
+    return jsonify(score_for_faculty(faculty, request.args.get("academicYear")))
+
+
+@hod_bp.get("/verifications")
+@jwt_required()
+@role_required("hod")
+def verifications():
+    user = current_user()
+    department = _department_or_error(user)
+    db = get_db()
+    faculty_ids = _dept_faculty_ids(department["_id"])
+    query = apply_activity_filters({"faculty_id": {"$in": faculty_ids}}, request.args, faculty_ids)
+    activities = list(
+        db.activities.find(query).sort(
+            [("submitted_at", -1), ("created_at", -1), ("_id", -1)]
+        )
+    )
+    return jsonify([activity_dict(item, db) for item in activities])
+
+
+@hod_bp.post("/activities/<activity_id>/verify")
+@jwt_required()
+@role_required("hod")
 def verify_activity(activity_id):
-    return _review(activity_id)
+    user = current_user()
+    department = _department_or_error(user)
+    data = json_body()
+    status = str(data.get("status") or "").strip().title()
+    if status not in {"Approved", "Rejected"}:
+        raise ValidationError("Status must be Approved or Rejected.")
+    remarks = clean_str(data.get("remarks") or data.get("hodRemarks"), "Remarks", max_length=2000)
+    if status == "Rejected" and not remarks:
+        raise ValidationError("Remarks are mandatory when rejecting an activity.")
 
+    db = get_db()
+    try:
+        activity = db.activities.find_one({"_id": ObjectId(str(activity_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid activity id.") from exc
+    if not activity:
+        raise NotFoundError("Activity not found.")
+    owner = db.users.find_one({"_id": activity.get("faculty_id")})
+    if not owner or owner.get("department_id") != department["_id"]:
+        raise ForbiddenError("This activity belongs to another department.")
+    if activity.get("status") not in {"Pending"}:
+        raise ConflictError("Only pending activities can be verified.")
 
-@hod_bp.post("/activities/<int:activity_id>/approve")
-@role_required("hod", "admin")
-def approve_activity(activity_id):
-    return _review(activity_id, forced_action="APPROVED")
-
-
-@hod_bp.post("/activities/<int:activity_id>/reject")
-@role_required("hod", "admin")
-def reject_activity(activity_id):
-    return _review(activity_id, forced_action="REJECTED")
-
-
-@hod_bp.post("/activities/<int:activity_id>/remarks")
-@role_required("hod", "admin")
-def add_activity_remarks(activity_id):
-    user = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    remarks = data.get("remarks")
-    if not remarks or not str(remarks).strip():
-        return jsonify({"success": False, "message": "remarks field is required."}), 400
-
-    activity, error = ApprovalService.add_activity_remarks(
-        activity_id=activity_id,
-        reviewer_user=user,
-        remarks=remarks,
-    )
-    if error:
-        status_code = 404 if "not found" in error.lower() else 400
-        if "Forbidden" in error:
-            status_code = 403
-        return jsonify({"success": False, "message": error}), status_code
-
-    return jsonify(
+    now = now_utc()
+    db.activities.update_one(
+        {"_id": activity["_id"]},
         {
-            "success": True,
-            "message": "Remarks recorded successfully.",
-            "activity": activity.to_dict(),
-        }
-    ), 200
-
-
-@hod_bp.get("/department-summary")
-@role_required("hod", "admin")
-def get_department_performance():
-    user = get_current_authenticated_user()
-    department, error = _department_for_request(user)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    academic_year_id = request.args.get("academic_year_id")
-    academic_year = None
-    if academic_year_id:
-        parsed, error = parse_int(academic_year_id, "academic_year_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        academic_year = db.session.get(AcademicYear, parsed)
-        if not academic_year:
-            return jsonify({"success": False, "message": "Academic year not found."}), 404
-    else:
-        academic_year = AcademicYear.query.filter_by(is_active=True).first()
-        if not academic_year:
-            academic_year = AcademicYear.query.order_by(
-                AcademicYear.start_date.desc()
-            ).first()
-
-    faculty_list = User.query.filter_by(
-        department_id=department.id, role="faculty"
-    ).all()
-
-    summary_data = []
-    for faculty in faculty_list:
-        activity_query = AcademicActivity.query.filter_by(faculty_id=faculty.id)
-        if academic_year:
-            activity_query = activity_query.filter_by(academic_year_id=academic_year.id)
-        activities = activity_query.all()
-
-        latest_official = None
-        if academic_year:
-            latest_official = (
-                APICalculationHistory.query.filter_by(
-                    faculty_id=faculty.id,
-                    academic_year_id=academic_year.id,
-                    status="OFFICIAL",
-                )
-                .order_by(APICalculationHistory.calculation_date.desc())
-                .first()
-            )
-
-        summary_data.append(
-            {
-                "faculty_id": faculty.id,
-                "name": faculty.display_name,
-                "employee_id": faculty.faculty_profile.employee_id
-                if faculty.faculty_profile
-                else "N/A",
-                "designation": faculty.faculty_profile.designation
-                if faculty.faculty_profile
-                else "N/A",
-                "total_activities": len(activities),
-                "approved_activities": sum(
-                    1 for activity in activities if activity.status == "APPROVED"
-                ),
-                "pending_verification": sum(
-                    1 for activity in activities if activity.status == "SUBMITTED"
-                ),
-                "draft_activities": sum(
-                    1 for activity in activities if activity.status == "DRAFT"
-                ),
-                "rejected_activities": sum(
-                    1 for activity in activities if activity.status == "REJECTED"
-                ),
-                "official_score": latest_official.total_final_score
-                if latest_official
-                else 0.0,
-                "score_calculated": bool(latest_official),
-                "calculation_history_id": latest_official.id
-                if latest_official
-                else None,
+            "$set": {
+                "status": status,
+                "hod_remarks": remarks,
+                "verified_at": now,
+                "verified_by_user_id": user["_id"],
+                "verified_by_name": user.get("name"),
+                "updated_at": now,
             }
+        },
+    )
+    updated = db.activities.find_one({"_id": activity["_id"]})
+    notify(
+        owner["_id"],
+        f"Activity {status}",
+        f"Your activity '{updated.get('title')}' was {status.lower()} by the HOD."
+        + (f" Remarks: {remarks}" if remarks else ""),
+        "approval" if status == "Approved" else "remarks",
+    )
+    write_audit(
+        user,
+        f"ACTIVITY_{status.upper()}",
+        f"{updated.get('title')} ({owner.get('employee_id')})",
+        {"remarks": remarks},
+    )
+    return success(
+        activity_dict(updated, db),
+        f"Activity {status.lower()} successfully.",
+    )
+
+
+def _report_bundle(user, report_type, year_label):
+    if report_type not in REPORT_TYPES:
+        raise ValidationError(
+            "Report type must be one of: " + ", ".join(sorted(REPORT_TYPES)) + "."
         )
-
-    return jsonify(
-        {
-            "success": True,
-            "department": department.to_dict(),
-            "academic_year": academic_year.to_dict() if academic_year else None,
-            "faculty_performance": summary_data,
-        }
-    ), 200
+    department = _department_or_error(user)
+    return build_department_report(department, report_type, year_label)
 
 
-@hod_bp.put("/documents/<int:document_id>/verify")
-@role_required("hod", "admin")
-def verify_document(document_id):
-    """Optional standalone document review.
-
-    The normal workflow verifies documents together with their parent
-    activity.  This endpoint supports documents that are not linked to an
-    activity.
-    """
-    user = get_current_authenticated_user()
-    document = db.session.get(SupportingDocument, document_id)
-    if not document:
-        return jsonify({"success": False, "message": "Document not found."}), 404
-
-    owner = db.session.get(User, document.faculty_id)
-    if user.role == "hod" and (
-        not owner or owner.department_id != user.department_id
-    ):
-        return jsonify({"success": False, "message": "Forbidden."}), 403
-    if document.activity and document.activity.status == "SUBMITTED":
-        return jsonify(
-            {
-                "success": False,
-                "message": "Review the parent activity; its documents are verified with it.",
-            }
-        ), 409
-
-    data = request.get_json(silent=True) or {}
-    status = str(data.get("verification_status", "")).upper().strip()
-    if status not in {"VERIFIED", "REJECTED", "PENDING"}:
-        return jsonify({"success": False, "message": "Invalid verification_status."}), 400
-
-    document.verification_status = status
-    document.remarks = data.get("remarks")
-    if status == "PENDING":
-        document.verified_by_user_id = None
-        document.verified_at = None
-    else:
-        from datetime import datetime, timezone
-
-        document.verified_by_user_id = user.id
-        document.verified_at = datetime.now(timezone.utc)
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="DOCUMENT_VERIFIED",
-        target_entity="SupportingDocument",
-        target_id=document.id,
-        details=f"Document marked {status}.",
+@hod_bp.get("/reports")
+@jwt_required()
+@role_required("hod")
+def report_preview():
+    user = current_user()
+    bundle = _report_bundle(
+        user, request.args.get("type", "department-summary"), request.args.get("academicYear")
     )
-    return jsonify(
-        {"success": True, "message": "Document verification updated.", "document": document.to_dict()}
-    ), 200
+    return jsonify(bundle["preview"])
+
+
+@hod_bp.get("/reports/download")
+@jwt_required()
+@role_required("hod")
+def report_download():
+    user = current_user()
+    bundle = _report_bundle(
+        user, request.args.get("type", "department-summary"), request.args.get("academicYear")
+    )
+    buffer = render_pdf(bundle)
+    filename = f"{bundle['preview'].get('reportType', 'department')}_{bundle['preview'].get('academicYear', 'year')}.pdf"
+    return send_file(
+        buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=filename,
+    )

@@ -1,9 +1,10 @@
-from flask_sqlalchemy import SQLAlchemy
-from flask_migrate import Migrate
-from flask_jwt_extended import JWTManager
-from flask_cors import CORS
+"""Flask extension singletons.
 
-db = SQLAlchemy()
-migrate = Migrate()
-jwt = JWTManager()
+MongoDB is accessed through :mod:`app.db`; only CORS and JWT are registered as
+classic Flask extensions here.
+"""
+from flask_cors import CORS
+from flask_jwt_extended import JWTManager
+
 cors = CORS()
+jwt = JWTManager()

@@ -1,140 +1,230 @@
-import pytest
+from __future__ import annotations
+
+from tests.conftest import headers
 
 
-def test_create_and_view_faculty_profile(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-
-    profile_payload = {
-        'employee_id': 'EMP-CSE-001',
-        'department_id': sample_users['cse'].id,
-        'designation': 'Assistant Professor',
-        'first_name': 'Anita',
-        'last_name': 'Deshmukh',
-        'date_of_birth': '1988-05-20',
-        'gender': 'Female',
-        'date_of_joining': '2019-08-01',
-        'contact_number': '+91-9988776655',
-        'alternate_email': 'anita.alt@example.com',
-        'research_interests': 'Data Mining, Big Data',
-        'subjects_handled': 'Data Warehousing, Python Programming'
-    }
-
-    # 1. Create Profile
-    res = client.post('/api/faculty/profile', json=profile_payload, headers=headers)
-    assert res.status_code == 201
-    data = res.get_json()
-    assert data['success'] is True
-    assert data['profile']['employee_id'] == 'EMP-CSE-001'
-
-    # 2. View Own Profile
-    res_get = client.get('/api/faculty/profile', headers=headers)
-    assert res_get.status_code == 200
-    assert res_get.get_json()['profile']['first_name'] == 'Anita'
-
-    # 3. HOD of same department can view
-    hod_headers = auth_headers(sample_users['hod'].id)
-    res_hod = client.get(f"/api/faculty/profile?faculty_id={sample_users['faculty'].id}", headers=hod_headers)
-    assert res_hod.status_code == 200
-
-    # 4. HOD of other department is FORBIDDEN
-    hod_ece_headers = auth_headers(sample_users['hod_ece'].id)
-    res_hod_ece = client.get(f"/api/faculty/profile?faculty_id={sample_users['faculty'].id}", headers=hod_ece_headers)
-    assert res_hod_ece.status_code == 403
+def test_profile_returns_contract_shape(client, faculty_headers):
+    response = client.get("/api/faculty/profile", headers=faculty_headers)
+    assert response.status_code == 200
+    payload = response.get_json()
+    personal = payload["personalInfo"]
+    assert personal["email"] == "faculty@college.edu"
+    assert personal["employeeId"] == "FAC101"
+    assert personal["department"] == "Computer Science and Engineering"
+    assert isinstance(payload["qualifications"], list)
+    assert isinstance(payload["work_experiences"], list)
+    assert payload["experience_summary"]["total_experience_years"] >= 0
 
 
-def test_update_profile(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-    # First create profile
-    client.post('/api/faculty/profile', json={
-        'employee_id': 'EMP-002',
-        'department_id': sample_users['cse'].id,
-        'designation': 'Lecturer',
-        'first_name': 'Test',
-        'last_name': 'User',
-        'date_of_joining': '2020-01-01',
-        'contact_number': '1234567890'
-    }, headers=headers)
+def test_update_personal_profile(client, faculty_headers):
+    response = client.put(
+        "/api/faculty/profile/personal",
+        headers=faculty_headers,
+        json={
+            "fullName": "Dr. Ramesh Sharma",
+            "dateOfBirth": "1980-04-12",
+            "gender": "Male",
+            "phone": "+91 98765 43210",
+            "address": "12 Faculty Quarters, Pune",
+            "researchInterests": "Computer vision, medical imaging",
+            "designation": "Associate Professor",
+        },
+    )
+    assert response.status_code == 200, response.get_json()
+    updated = response.get_json()["data"]
+    assert updated["dateOfBirth"] == "1980-04-12"
+    assert updated["gender"] == "Male"
+    assert updated["phone"] == "+91 98765 43210"
+    assert updated["researchInterests"] == "Computer vision, medical imaging"
 
-    # Update designation and phone
-    res_update = client.put('/api/faculty/profile', json={
-        'designation': 'Assistant Professor (Senior Scale)',
-        'contact_number': '9876543210'
-    }, headers=headers)
-    assert res_update.status_code == 200
-    updated_data = res_update.get_json()['profile']
-    assert updated_data['designation'] == 'Assistant Professor (Senior Scale)'
-    assert updated_data['contact_number'] == '9876543210'
-
-
-def test_qualifications_crud(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-    # Profile creation
-    client.post('/api/faculty/profile', json={
-        'employee_id': 'EMP-003',
-        'department_id': sample_users['cse'].id,
-        'designation': 'Assistant Professor',
-        'first_name': 'Vikram',
-        'last_name': 'Singh',
-        'date_of_joining': '2018-06-01',
-        'contact_number': '9123456780'
-    }, headers=headers)
-
-    # Add qualification
-    q_payload = {
-        'degree': 'Ph.D.',
-        'specialization': 'Computer Engineering',
-        'institution': 'IIT Bombay',
-        'board_university': 'IIT Bombay',
-        'year_of_passing': 2017,
-        'percentage_or_cgpa': '9.5 CGPA'
-    }
-    res_add = client.post('/api/faculty/qualifications', json=q_payload, headers=headers)
-    assert res_add.status_code == 201
-    qual_id = res_add.get_json()['qualification']['id']
-
-    # List qualifications
-    res_list = client.get('/api/faculty/qualifications', headers=headers)
-    assert res_list.status_code == 200
-    assert len(res_list.get_json()['qualifications']) == 1
-
-    # Delete qualification
-    res_del = client.delete(f'/api/faculty/qualifications/{qual_id}', headers=headers)
-    assert res_del.status_code == 200
-    assert client.get('/api/faculty/qualifications', headers=headers).get_json()['qualifications'] == []
+    response = client.get("/api/faculty/profile", headers=faculty_headers)
+    profile = response.get_json()
+    assert profile["personalInfo"]["address"] == "12 Faculty Quarters, Pune"
 
 
-def test_experience_crud(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-    # Profile
-    client.post('/api/faculty/profile', json={
-        'employee_id': 'EMP-004',
-        'department_id': sample_users['cse'].id,
-        'designation': 'Assistant Professor',
-        'first_name': 'Meera',
-        'last_name': 'Nair',
-        'date_of_joining': '2021-07-01',
-        'contact_number': '9876500000'
-    }, headers=headers)
+def test_update_profile_rejects_invalid_date_and_duplicate_email(client, faculty_headers):
+    response = client.put(
+        "/api/faculty/profile/personal",
+        headers=faculty_headers,
+        json={"dateOfBirth": "not-a-date"},
+    )
+    assert response.status_code == 422
 
-    # Add experience
-    exp_payload = {
-        'organization': 'Apex Software Tech',
-        'designation': 'Software Engineer',
-        'experience_type': 'industry',
-        'from_date': '2019-01-01',
-        'to_date': '2021-06-30',
-        'is_current': False,
-        'description': 'Backend Python developer'
-    }
-    res_add = client.post('/api/faculty/experience', json=exp_payload, headers=headers)
-    assert res_add.status_code == 201
-    exp_id = res_add.get_json()['experience']['id']
+    response = client.put(
+        "/api/faculty/profile/personal",
+        headers=faculty_headers,
+        json={"email": "faculty2@college.edu"},
+    )
+    assert response.status_code == 409
 
-    # List
-    res_list = client.get('/api/faculty/experience', headers=headers)
-    assert res_list.status_code == 200
-    assert len(res_list.get_json()['experiences']) == 1
 
-    # Delete
-    res_del = client.delete(f'/api/faculty/experience/{exp_id}', headers=headers)
-    assert res_del.status_code == 200
+def test_qualification_crud(client, faculty_headers):
+    created = client.post(
+        "/api/faculty/qualifications",
+        headers=faculty_headers,
+        json={
+            "degree": "Ph.D.",
+            "specialization": "Computer Science",
+            "institution": "IIT Bombay",
+            "yearOfPassing": "2009",
+            "percentageOrCgpa": "8.7 CGPA",
+        },
+    )
+    assert created.status_code == 201, created.get_json()
+    record = created.get_json()["data"]
+    assert record["degree"] == "Ph.D."
+    assert record["year_of_passing"] == 2009
+    qualification_id = record["id"]
+
+    listed = client.get("/api/faculty/qualifications", headers=faculty_headers)
+    assert listed.status_code == 200
+    assert any(item["id"] == qualification_id for item in listed.get_json())
+
+    updated = client.put(
+        f"/api/faculty/qualifications/{qualification_id}",
+        headers=faculty_headers,
+        json={
+            "degree": "Ph.D.",
+            "specialization": "Artificial Intelligence",
+            "institution": "IIT Bombay",
+            "yearOfPassing": "2010",
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["data"]["specialization"] == "Artificial Intelligence"
+    assert updated.get_json()["data"]["yearOfPassing"] == "2010"
+
+    deleted = client.delete(
+        f"/api/faculty/qualifications/{qualification_id}", headers=faculty_headers
+    )
+    assert deleted.status_code == 200
+
+    missing = client.put(
+        f"/api/faculty/qualifications/{qualification_id}",
+        headers=faculty_headers,
+        json={"degree": "M.Tech"},
+    )
+    assert missing.status_code == 404
+
+
+def test_qualification_validation_and_ownership(client, faculty_headers):
+    response = client.post(
+        "/api/faculty/qualifications", headers=faculty_headers, json={"degree": ""}
+    )
+    assert response.status_code == 422
+
+    response = client.post(
+        "/api/faculty/qualifications",
+        headers=faculty_headers,
+        json={"degree": "M.Tech", "yearOfPassing": "12"},
+    )
+    assert response.status_code == 422
+
+    created = client.post(
+        "/api/faculty/qualifications",
+        headers=faculty_headers,
+        json={"degree": "M.Tech", "institution": "SPPU", "yearOfPassing": "2005"},
+    )
+    qualification_id = created.get_json()["data"]["id"]
+
+    other_headers = headers(client, "faculty2@college.edu")
+    response = client.put(
+        f"/api/faculty/qualifications/{qualification_id}",
+        headers=other_headers,
+        json={"degree": "M.Sc"},
+    )
+    assert response.status_code == 404
+    response = client.delete(
+        f"/api/faculty/qualifications/{qualification_id}", headers=other_headers
+    )
+    assert response.status_code == 404
+
+    response = client.put(
+        "/api/faculty/qualifications/not-an-id",
+        headers=faculty_headers,
+        json={"degree": "M.Sc"},
+    )
+    assert response.status_code == 422
+
+
+def test_experience_crud_and_validation(client, faculty_headers):
+    created = client.post(
+        "/api/faculty/experience",
+        headers=faculty_headers,
+        json={
+            "institution": "Sinhgad College of Engineering",
+            "designation": "Assistant Professor",
+            "employmentType": "Full-Time Regular",
+            "startDate": "2015-06-01",
+            "endDate": "2020-05-31",
+        },
+    )
+    assert created.status_code == 201, created.get_json()
+    record = created.get_json()["data"]
+    assert record["institution"] == "Sinhgad College of Engineering"
+    assert record["startDate"] == "2015-06-01"
+    assert record["endDate"] == "2020-05-31"
+    experience_id = record["id"]
+
+    current = client.post(
+        "/api/faculty/experience",
+        headers=faculty_headers,
+        json={
+            "institution": "College of Engineering & Technology",
+            "designation": "Associate Professor",
+            "startDate": "2020-06-01",
+            "isCurrent": True,
+        },
+    )
+    assert current.status_code == 201
+    assert current.get_json()["data"]["isCurrent"] is True
+
+    listed = client.get("/api/faculty/experience", headers=faculty_headers)
+    assert listed.status_code == 200
+    assert len(listed.get_json()) >= 2
+
+    updated = client.put(
+        f"/api/faculty/experience/{experience_id}",
+        headers=faculty_headers,
+        json={
+            "institution": "Sinhgad College of Engineering",
+            "designation": "Senior Assistant Professor",
+            "startDate": "2015-06-01",
+            "endDate": "2020-05-31",
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["data"]["designation"] == "Senior Assistant Professor"
+
+    invalid = client.post(
+        "/api/faculty/experience",
+        headers=faculty_headers,
+        json={
+            "institution": "Bad Dates Institute",
+            "designation": "Lecturer",
+            "startDate": "2020-01-01",
+            "endDate": "2019-01-01",
+        },
+    )
+    assert invalid.status_code == 422
+
+    deleted = client.delete(
+        f"/api/faculty/experience/{experience_id}", headers=faculty_headers
+    )
+    assert deleted.status_code == 200
+
+
+def test_dashboard_summary(client, faculty_headers):
+    response = client.get("/api/faculty/dashboard/summary", headers=faculty_headers)
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["profile"]["employeeId"] == "FAC101"
+    assert isinstance(payload["completionPercentage"], int)
+    stats = payload["stats"]
+    for key in ["totalSubmitted", "totalActivities", "approved", "pending", "rejected", "draft"]:
+        assert key in stats
+    assert stats["totalActivities"] == len(payload["recentActivities"]) + max(
+        0, stats["totalActivities"] - 5
+    )
+    assert payload["apiScore"]["overallScore"]["finalAccepted"] >= 0
+    assert len(payload["apiScore"]["categories"]) == 3

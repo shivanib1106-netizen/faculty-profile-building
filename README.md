@@ -1,13 +1,15 @@
 # Faculty Profile Builder with Automated API Calculation System
 
-A role-based academic dashboard for faculty, Heads of Department (HOD) and
-administrators. Faculty build their profile and submit teaching, co-curricular
-and research activities; HODs verify them; administrators manage users,
-departments, academic years and scoring configuration. Official API scores are
-calculated by the backend and only displayed here.
+A full-stack, role-based academic dashboard for faculty, Heads of Department
+(HOD) and administrators. Faculty build their profile and submit teaching,
+co-curricular and research activities; HODs verify them; administrators manage
+users, departments, academic years and scoring configuration. The Flask backend
+calculates the UGC 2018 Academic/Research Score (Appendix II, Table 2) and
+generates PDF reports. MongoDB is the only application database.
 
-This repository is the **React frontend only**. It talks to an existing Flask
-REST backend over JSON.
+This repository contains both the **React frontend** (`src/`) and the **Flask
+REST backend** (`backend/`). The frontend can also run against an opt-in
+in-browser mock backend for UI review.
 
 ---
 
@@ -17,7 +19,7 @@ REST backend over JSON.
 - [Features by role](#features-by-role)
 - [Quick start](#quick-start)
 - [Environment variables](#environment-variables)
-- [Connecting the Flask backend](#connecting-the-flask-backend)
+- [Backend and API contract](#backend-and-api-contract)
 - [Demo mode](#demo-mode)
 - [Available scripts](#available-scripts)
 - [Project structure](#project-structure)
@@ -43,6 +45,10 @@ REST backend over JSON.
 | HTTP | Fetch API via one centralised client |
 | Build tool | Vite 5 |
 | Icons | Inline SVG through a local `Icon` component |
+| Backend | Python Flask 3 REST API (application factory) |
+| Database | MongoDB (PyMongo); no MySQL/SQLite/PostgreSQL |
+| Authentication | Flask-JWT-Extended bearer tokens + MongoDB blocklist |
+| Reports | ReportLab server-side PDF generation |
 
 No Bootstrap, Tailwind, Material UI, Ant Design, jQuery, Next.js, chart library
 or AI/chatbot integration is used.
@@ -54,7 +60,8 @@ or AI/chatbot integration is used.
 ### Faculty
 
 - Dashboard with profile completeness, activity statistics and the
-  backend-calculated API score (with empty states when no score exists).
+  backend-calculated UGC Academic/Research Score (with empty states when no
+  score exists).
 - Personal profile editing; educational qualifications and work experience CRUD.
 - Category I (teaching), Category II (co-curricular/professional development) and
   Category III (research) activity forms with draft/save-and-submit workflows.
@@ -62,8 +69,12 @@ or AI/chatbot integration is used.
 - Edit, delete and submit only for `Draft` and `Rejected` activities.
 - Supporting document vault with server-provided upload limits, authenticated
   downloads and drag-and-drop upload.
-- Official API score screen with category-wise breakdown, caps and status —
-  display only.
+- Official/provisional UGC score screen with category-wise breakdown, rule
+  codes, caps, eligibility checks, warnings and calculation history — display
+  only; the browser never recomputes scores.
+- Category III forms capture optional UGC classification metadata (publication
+  type, author count, patent scope, project amount/status/role, guidance degree
+  and status, conference level) so the correct Table 2 row is unambiguous.
 - Reports: preview and server-generated PDF download.
 - Notifications and password change.
 
@@ -85,7 +96,8 @@ or AI/chatbot integration is used.
   activate/deactivate (cannot deactivate your own account).
 - Faculty overview (read-only) with activity and score totals.
 - Department management, academic-year management with a single active year.
-- API scoring rule configuration (reference only; the backend calculates).
+- UGC 2018 Table 2 scoring-rule catalogue (read-only verified values) with
+  institutional per-activity maximum/version overrides.
 - Activity category management (keys and activity types).
 - Audit log viewer with search and action filters.
 - System settings: institution details, registration policy, rejection-remarks
@@ -108,18 +120,47 @@ or AI/chatbot integration is used.
 
 - Node.js 18 or newer (developed on Node 26)
 - npm 9 or newer
-- The Flask backend running and reachable (optional if using demo mode)
+- Python 3.10+ (developed with 3.12)
+- MongoDB running locally (`mongodb://127.0.0.1:27017`) or a MongoDB Atlas URI
 
-### Install and run
+### 1. Start the backend
 
 ```bash
-cd faculty-profile-frontend
+cd backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+
+pip install -r requirements.txt
+cp .env.example .env        # Windows: copy .env.example .env
+python -m flask --app run.py seed-db
+python run.py
+```
+
+The API runs at `http://127.0.0.1:5000`. See
+[`backend/README.md`](backend/README.md) for MongoDB, seeding and environment
+details.
+
+### 2. Start the frontend
+
+```bash
 npm install
-cp .env.example .env      # Windows: copy .env.example .env
+cp .env.example .env        # Windows: copy .env.example .env
 npm run dev
 ```
 
-Vite starts on `http://localhost:3000` (configured in `vite.config.js`).
+Vite starts on `http://localhost:3000` (configured in `vite.config.js`). Set
+`VITE_API_BASE_URL=http://localhost:5000/api` in the frontend `.env`.
+
+### 3. Sign in
+
+Real backend demo accounts use the password `Demo@123`:
+
+| Role | Email |
+| --- | --- |
+| Faculty | `faculty@college.edu` |
+| HOD | `hod@college.edu` |
+| Administrator | `admin@college.edu` |
 
 ### Production build
 
@@ -159,18 +200,26 @@ VITE_USE_MOCK=false
 
 ---
 
-## Connecting the Flask backend
+## Backend and API contract
 
-1. Start Flask so the API is reachable, for example
-   `http://localhost:5000/api`.
-2. Set `VITE_API_BASE_URL` to that base (including any prefix).
-3. Ensure CORS allows the Vite origin, the `Authorization` and `Content-Type`
-   headers, and `GET, POST, PUT, PATCH, DELETE, OPTIONS`.
-4. Sign in with a real account created by the backend or an administrator.
+The bundled Flask backend lives in [`backend/`](backend/README.md) and uses
+MongoDB. It implements:
 
-The frontend expects the routes, payloads, status codes and error format
-documented in [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md). No endpoint is
-invented at runtime: every call lives in `src/api/`.
+- JWT authentication with role guards and token revocation.
+- Faculty profile, qualification and experience CRUD.
+- Category I/II/III activities with HOD verification.
+- Evidence upload/download with validation and verification status.
+- The UGC 2018 Academic/Research Score engine, calculation history and PDF
+  reports.
+- Administrator user, department, academic-year, rule, category and settings
+  management.
+
+The frontend expects the routes, payloads, status codes and error format in
+[`docs/API_CONTRACT.md`](docs/API_CONTRACT.md). The scoring rules, caps,
+author shares, evidence gating and eligibility profiles are documented in
+[`docs/UGC_API_CALCULATION_METHODOLOGY.md`](docs/UGC_API_CALCULATION_METHODOLOGY.md).
+
+No endpoint is invented at runtime: every call lives in `src/api/`.
 
 If the backend is unreachable, the UI shows a clear connection error
 (`ApiError` with `status: 0`) instead of falling back to fake data.
@@ -231,18 +280,26 @@ They are development aids and are not part of the production bundle.
 ## Project structure
 
 ```
-faculty-profile-frontend/
+faculty-profile/
+├── backend/
+│   ├── app/                    # Flask routes, services, serializers, utils
+│   ├── tests/                  # pytest suites
+│   ├── seed.py                 # MongoDB reference data + demo accounts
+│   ├── run.py
+│   ├── requirements.txt
+│   └── README.md
 ├── docs/
-│   └── API_CONTRACT.md        # Assumed backend contract
-├── index.html                 # Vite entry (root level)
+│   ├── API_CONTRACT.md         # Frontend/backend contract
+│   └── UGC_API_CALCULATION_METHODOLOGY.md
+├── index.html                  # Vite entry (root level)
 ├── public/
 │   └── favicon.svg
 ├── scripts/
-│   ├── ui-smoke.mjs           # Route/render/mobile smoke test
-│   └── ui-flows.mjs           # Interaction flow test
+│   ├── ui-smoke.mjs            # Route/render/mobile smoke test
+│   └── ui-flows.mjs            # Interaction flow test
 ├── src/
 │   ├── api/
-│   │   ├── apiClient.js       # Fetch wrapper, token, 401 event, blobs
+│   │   ├── apiClient.js        # Fetch wrapper, token, 401 event, blobs
 │   │   ├── authApi.js
 │   │   ├── facultyApi.js
 │   │   ├── activityApi.js
@@ -254,16 +311,16 @@ faculty-profile-frontend/
 │   │   ├── notificationApi.js
 │   │   ├── systemApi.js
 │   │   └── mock/
-│   │       ├── demoData.js    # Demo dataset (opt-in only)
-│   │       └── mockAdapter.js # Demo route table
-│   ├── components/            # Layout, Sidebar, Navbar, Modal, guards, ...
+│   │       ├── demoData.js     # Demo dataset (opt-in only)
+│   │       └── mockAdapter.js  # Demo route table
+│   ├── components/             # Layout, Sidebar, Navbar, Modal, guards, ...
 │   ├── context/AuthContext.jsx
-│   ├── hooks/                 # useAuth, useReferenceData
-│   ├── pages/                 # One component per screen
-│   ├── styles/                # global, auth, dashboard, forms, tables, ...
+│   ├── hooks/                  # useAuth, useReferenceData
+│   ├── pages/                  # One component per screen
+│   ├── styles/                 # global, auth, dashboard, forms, tables, ...
 │   ├── utils/helpers.js
-│   ├── App.jsx                # Route map and role guards
-│   └── main.jsx               # Entry, CSS imports, providers
+│   ├── App.jsx                 # Route map and role guards
+│   └── main.jsx                # Entry, CSS imports, providers
 └── vite.config.js
 ```
 
@@ -348,14 +405,30 @@ See [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) for:
 - Score, report, notification and reference-data shapes.
 - The demo-mode contract.
 
-The mock adapter mirrors this document so screens behave the same way against
-the real backend.
+See [`docs/UGC_API_CALCULATION_METHODOLOGY.md`](docs/UGC_API_CALCULATION_METHODOLOGY.md)
+for the verified UGC 2018 Table 2 rules, author/project shares, caps,
+official-vs-provisional calculation, eligibility profiles, amendment review and
+limitations.
+
+The mock adapter mirrors the contract so screens behave the same way against the
+real backend.
 
 ---
 
 ## Testing
 
-The frontend was verified with:
+### Backend
+
+```bash
+cd backend
+python -m pytest          # 65 tests; uses local MongoDB or MONGO_MOCK=1
+```
+
+The backend suite covers authentication, profile CRUD, activities, HOD
+verification, documents, the UGC calculator, scores/history, reports, admin
+routes, role guards and token handling.
+
+### Frontend
 
 ```bash
 npm run build                 # production build must succeed
@@ -394,16 +467,18 @@ They are not a substitute for integration testing against the real Flask API.
 
 ## Known limitations
 
-- **No backend is bundled.** Real login, file uploads, PDF generation and score
-  values require the Flask service described in the API contract.
-- The assumed contract may need small path or field adjustments for an existing
-  backend. Change them in `src/api/*` only — never in page components.
+- MongoDB must be running (locally or Atlas); the backend does not fall back to
+  another database.
+- Score values require activities and HOD verification; an empty year shows an
+  empty state instead of a fabricated score.
 - Profile completeness is a local UI indicator derived from filled fields and
   section presence; it is not an official API score.
 - There is no pagination because the contract returns full arrays. Add it in the
   API modules and tables if dataset size requires it.
 - Reports are generated by the backend; the frontend only previews returned JSON
   and downloads returned bytes.
+- The UGC calculator is an aid for CAS/recruitment review, not a substitute for
+  the screening/selection committee's decision.
 
 ---
 
@@ -412,6 +487,7 @@ They are not a substitute for integration testing against the real Flask API.
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | “Unable to reach the server at …” | Flask not running or wrong base URL | Start Flask; check `VITE_API_BASE_URL` |
+| Backend exits on startup | MongoDB not running or wrong URI | Start MongoDB; check `MONGODB_URI` |
 | CORS error in the console | Backend does not allow the Vite origin/headers | Configure Flask-CORS as shown in the API contract |
 | Immediate redirect to `/login` | Token expired or `/auth/me` returned 401 | Sign in again; check token lifetime |
 | Login succeeds but dashboard is empty | Backend returned no data for that user | Verify seed data and role/department links |

@@ -1,519 +1,555 @@
-"""Initialise baseline data.
+"""Seed reference data, UGC rules and optional demonstration accounts.
 
-Seeds default departments, academic years, activity categories, demo accounts,
-and standard institution-approved UGC Regulation 2018 template scoring rules for
-Category I, Category II, and Category III activities. All scoring rules and caps
-can be configured or customized by administrators.
+Run from the ``backend`` directory:
+
+    python seed.py
+    flask --app run.py seed-db
+
+The seeder is idempotent.  It never overwrites existing user accounts or
+administrator-edited scoring rules; it only fills in missing baseline data.
 """
+from __future__ import annotations
+
+import hashlib
 import os
-from datetime import date
+import sys
+from datetime import datetime
 
-from app import create_app
-from app.extensions import db
-from app.models.academic_year import AcademicYear
-from app.models.department import Department
-from app.models.faculty import FacultyProfile, Qualification, WorkExperience
-from app.models.scoring_rule import ActivityCategory, APIScoringRule
-from app.models.system_setting import SystemSetting
-from app.models.user import User
+from bson import ObjectId
+from werkzeug.security import generate_password_hash
+
+from app.config import basedir
+from app.db import get_db, init_mongo
+from app.services.ugc_rules import seed_ugc_rules
+from app.utils.helpers import now_utc
+
+DEMO_PASSWORD = "Demo@123"
+
+DEPARTMENTS = [
+    ("CSE", "Computer Science and Engineering"),
+    ("ECE", "Electronics and Communication Engineering"),
+    ("ME", "Mechanical Engineering"),
+    ("CE", "Civil Engineering"),
+    ("MBA", "Department of Management Studies"),
+]
+
+ACADEMIC_YEARS = [
+    ("2024-2025", "2024-07-01", "2025-06-30", "2025-04-30", "Archived", False),
+    ("2025-2026", "2025-07-01", "2026-06-30", "2026-04-30", "Archived", False),
+    ("2026-2027", "2026-07-01", "2027-06-30", "2027-04-30", "Active", True),
+]
+
+CATEGORIES = [
+    (
+        "cat1",
+        "CATEGORY_I",
+        "Category I - Teaching, Learning and Evaluation",
+        "Category I",
+        [
+            "Teaching Workload",
+            "Teaching Materials Preparation",
+            "Innovative Teaching Methods",
+            "Curriculum Development / BOS",
+            "Examination Duties (Invigilation/Squad)",
+            "Evaluation & Paper Assessment",
+            "Student Mentoring & Advising",
+            "Other Approved Teaching Activities",
+        ],
+    ),
+    (
+        "cat2",
+        "CATEGORY_II",
+        "Category II - Co-curricular, Extension and Professional Development",
+        "Category II",
+        [
+            "Workshops & FDPs",
+            "Extension Activities",
+            "Community Engagement",
+            "NSS and NCC Activities",
+            "Seminars & Symposia",
+            "National / International Conferences",
+            "Professional Development Programmes",
+            "Institutional Responsibilities (Dean, HOD, Coordinator)",
+        ],
+    ),
+    (
+        "cat3",
+        "CATEGORY_III",
+        "Category III - Research and Academic Contributions",
+        "Category III",
+        [
+            "Research Publications",
+            "Books and Book Chapters",
+            "Patents",
+            "Research Projects",
+            "Research Guidance",
+            "Conference Presentations",
+            "Research Awards & Fellowships",
+            "Consultancy Projects",
+            "Other Approved Research Contributions",
+        ],
+    ),
+]
 
 
-def _ensure_department(name, code, description):
-    department = Department.query.filter_by(code=code).first()
-    if not department:
-        department = Department(name=name, code=code, description=description)
-        db.session.add(department)
-        db.session.flush()
-    return department
+def _date(value):
+    if not value:
+        return None
+    return datetime.strptime(value, "%Y-%m-%d")
 
 
-def _ensure_user(username, email, role, password, department=None):
-    user = User.query.filter_by(username=username).first()
-    if not user:
-        user = User(
-            username=username,
-            email=email,
-            role=role,
-            department_id=department.id if department else None,
-            is_active=True,
+def _ensure_departments(db):
+    for code, name in DEPARTMENTS:
+        db.departments.update_one(
+            {"code": code},
+            {
+                "$setOnInsert": {
+                    "code": code,
+                    "name": name,
+                    "description": f"{name} department",
+                    "hod_name": "",
+                    "active_status": "Active",
+                    "created_at": now_utc(),
+                    "updated_at": now_utc(),
+                }
+            },
+            upsert=True,
         )
-        user.set_password(password)
-        db.session.add(user)
-        db.session.flush()
-    return user
 
 
-def seed_database():
-    app = create_app()
+def _ensure_years(db):
+    for label, start, end, deadline, status, is_active in ACADEMIC_YEARS:
+        db.academic_years.update_one(
+            {"year_label": label},
+            {
+                "$setOnInsert": {
+                    "year_label": label,
+                    "start_date": _date(start),
+                    "end_date": _date(end),
+                    "submission_deadline": _date(deadline),
+                    "status": status,
+                    "is_active": is_active,
+                    "created_at": now_utc(),
+                    "updated_at": now_utc(),
+                }
+            },
+            upsert=True,
+        )
+
+
+def _ensure_categories(db):
+    for key, code, name, short_name, types in CATEGORIES:
+        db.activity_categories.update_one(
+            {"category_code": code},
+            {
+                "$setOnInsert": {
+                    "category_key": key,
+                    "category_code": code,
+                    "name": name,
+                    "short_name": short_name,
+                    "description": name,
+                    "status": "Active",
+                    "activity_types": types,
+                    "max_score_limit": None,
+                    "min_score_required": None,
+                    "created_at": now_utc(),
+                    "updated_at": now_utc(),
+                }
+            },
+            upsert=True,
+        )
+
+
+def _ensure_settings(db):
+    db.system_settings.update_one(
+        {"_id": "global"},
+        {
+            "$setOnInsert": {
+                "institution_name": "College of Engineering & Technology",
+                "support_email": "api-cell@college.edu",
+                "allow_self_registration": True,
+                "require_hod_remarks_on_rejection": True,
+                "max_upload_size_mb": 10,
+                "allowed_file_types": ["pdf", "jpg", "jpeg", "png"],
+                "active_framework_id": "ugc-2018-ars",
+                "active_profile_id": "institutional-review",
+                "created_at": now_utc(),
+            }
+        },
+        upsert=True,
+    )
+
+
+def _ensure_user(db, *, name, employee_id, email, role, department_code, designation, password):
+    existing = db.users.find_one({"email": email})
+    if existing:
+        return existing, False
+    department = db.departments.find_one({"code": department_code}) if department_code else None
+    now = now_utc()
+    doc = {
+        "name": name,
+        "username": employee_id.lower(),
+        "employee_id": employee_id.upper(),
+        "email": email.lower(),
+        "phone": "",
+        "role": role,
+        "department_id": department["_id"] if department else None,
+        "designation": designation,
+        "password_hash": generate_password_hash(password),
+        "is_active": True,
+        "institution_name": "College of Engineering & Technology",
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.users.insert_one(doc).inserted_id
+    if role in {"faculty", "hod"}:
+        parts = name.split(" ", 1)
+        db.faculty_profiles.insert_one(
+            {
+                "user_id": doc["_id"],
+                "employee_id": doc["employee_id"],
+                "first_name": parts[0],
+                "last_name": parts[1] if len(parts) > 1 else "",
+                "department_id": doc["department_id"],
+                "designation": designation,
+                "discipline_group": "science",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+    return doc, True
+
+
+def _write_demo_pdf(path, title):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    pdf = canvas.Canvas(path, pagesize=A4)
+    pdf.setTitle(title)
+    pdf.setFont("Helvetica-Bold", 14)
+    pdf.drawString(72, 770, "Supporting Evidence (Demo)")
+    pdf.setFont("Helvetica", 11)
+    pdf.drawString(72, 740, title)
+    pdf.drawString(72, 720, "Seeded demonstration document - not an official certificate.")
+    pdf.save()
+
+
+def _evidence_document(db, faculty, activity, label):
+    try:
+        from flask import current_app
+
+        upload_root = current_app.config["UPLOAD_FOLDER"]
+    except Exception:  # noqa: BLE001
+        upload_root = os.path.join(basedir, "uploads")
+    folder = os.path.join(upload_root, str(faculty["_id"]))
+    stored_name = f"demo_{activity['_id']}.pdf"
+    path = os.path.join(folder, stored_name)
+    _write_demo_pdf(path, label)
+    with open(path, "rb") as handle:
+        content = handle.read()
+    now = now_utc()
+    doc = {
+        "faculty_id": faculty["_id"],
+        "department_id": faculty.get("department_id"),
+        "activity_id": activity["_id"],
+        "title": label,
+        "category": "Research Publication",
+        "original_filename": "demo_evidence.pdf",
+        "stored_filename": stored_name,
+        "file_path": path,
+        "file_type": "application/pdf",
+        "file_size": len(content),
+        "checksum_sha256": hashlib.sha256(content).hexdigest(),
+        "verification_status": "Verified",
+        "remarks": "Seeded demonstration evidence.",
+        "upload_date": now,
+        "uploaded_by_user_id": faculty["_id"],
+        "verified_by_user_id": None,
+        "verified_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.documents.insert_one(doc).inserted_id
+    db.activities.update_one({"_id": activity["_id"]}, {"$set": {"document_id": doc["_id"]}})
+    return doc
+
+
+def _insert_activity(db, faculty, category, year, *, title, activity_type, status, extra=None, evidence=False):
+    now = now_utc()
+    doc = {
+        "faculty_id": faculty["_id"],
+        "department_id": faculty.get("department_id"),
+        "category_id": category["_id"],
+        "category_code": category["category_code"],
+        "category_name": category["name"],
+        "academic_year_id": year["_id"],
+        "academic_year_label": year.get("year_label"),
+        "activity_type": activity_type,
+        "title": title,
+        "description": extra.get("details", "") if extra else "",
+        "activity_date": _date(extra.get("activityDate")) if extra and extra.get("activityDate") else now,
+        "duration_or_units": 1,
+        "status": status,
+        "document_id": None,
+        "additional_data": extra or {},
+        "created_at": now,
+        "updated_at": now,
+    }
+    if status == "Pending":
+        doc["submitted_at"] = now
+    doc["_id"] = db.activities.insert_one(doc).inserted_id
+    if evidence:
+        _evidence_document(db, faculty, doc, f"Evidence: {title}")
+    return doc
+
+
+def _seed_demo_activities(db):
+    year = db.academic_years.find_one({"is_active": True})
+    faculty = db.users.find_one({"email": "faculty@college.edu"})
+    second = db.users.find_one({"email": "faculty2@college.edu"})
+    cse = db.departments.find_one({"code": "CSE"})
+    if not year or not faculty or not cse:
+        return
+    if db.activities.count_documents({"faculty_id": faculty["_id"]}) > 0:
+        return
+
+    category_i = db.activity_categories.find_one({"category_code": "CATEGORY_I"})
+    category_iii = db.activity_categories.find_one({"category_code": "CATEGORY_III"})
+
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="Deep Learning for Early Diagnosis of Diabetic Retinopathy",
+        activity_type="Research Publications",
+        status="Approved",
+        evidence=True,
+        extra={
+            "publicationType": "Journal Article",
+            "journalOrPublisher": "IEEE Access",
+            "issnOrIsbn": "2169-3536",
+            "indexing": "SCI / SCIE Indexed",
+            "impactFactor": "1.8",
+            "authorshipRole": "Sole Author",
+            "authorCount": 1,
+            "details": "Peer-reviewed journal article indexed in SCIE.",
+            "activityDate": "2026-08-20",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="Applied Machine Learning in Healthcare",
+        activity_type="Books and Book Chapters",
+        status="Approved",
+        evidence=True,
+        extra={
+            "publicationType": "Chapter in Edited Book",
+            "journalOrPublisher": "Springer",
+            "issnOrIsbn": "978-981-000000-0",
+            "authorshipRole": "First Author",
+            "authorCount": 2,
+            "details": "Contributed chapter in an edited volume.",
+            "activityDate": "2026-09-10",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="Ph.D. thesis supervision - awarded",
+        activity_type="Research Guidance",
+        status="Approved",
+        evidence=True,
+        extra={
+            "guidanceDegree": "Ph.D.",
+            "guidanceStatus": "Awarded",
+            "supervisionRole": "Supervisor",
+            "details": "Thesis awarded by the university.",
+            "activityDate": "2026-10-05",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="Paper presentation at an international conference abroad",
+        activity_type="Conference Presentations",
+        status="Approved",
+        evidence=True,
+        extra={
+            "conferenceLevel": "International (Abroad)",
+            "role": "Paper Presentation",
+            "details": "Presented a full paper in the conference proceedings.",
+            "activityDate": "2026-09-25",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="AI-assisted diagnostic support system (seed grant)",
+        activity_type="Research Projects",
+        status="Approved",
+        evidence=True,
+        extra={
+            "projectStatus": "Ongoing",
+            "projectAmount": "24 Lakhs",
+            "projectRole": "Principal Investigator",
+            "details": "Funded research project.",
+            "activityDate": "2026-07-15",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_i,
+        year,
+        title="Flipped classroom module for CS701",
+        activity_type="Innovative Teaching Methods",
+        status="Approved",
+        evidence=False,
+        extra={
+            "courseCode": "CS701",
+            "semester": "Odd Semester",
+            "details": "Designed and delivered a flipped classroom module.",
+            "activityDate": "2026-08-05",
+        },
+    )
+    _insert_activity(
+        db,
+        faculty,
+        category_iii,
+        year,
+        title="Journal article awaiting verification",
+        activity_type="Research Publications",
+        status="Pending",
+        evidence=False,
+        extra={
+            "publicationType": "Journal Article",
+            "journalOrPublisher": "Elsevier",
+            "impactFactor": "2.4",
+            "authorshipRole": "First Author",
+            "authorCount": 3,
+            "details": "Submitted for departmental verification.",
+            "activityDate": "2026-11-02",
+        },
+    )
+
+    if second:
+        _insert_activity(
+            db,
+            second,
+            category_iii,
+            year,
+            title="Federated Learning for Privacy-Preserving Analytics",
+            activity_type="Research Publications",
+            status="Approved",
+            evidence=True,
+            extra={
+                "publicationType": "Journal Article",
+                "journalOrPublisher": "ACM Transactions",
+                "impactFactor": "2.1",
+                "authorshipRole": "First Author",
+                "authorCount": 2,
+                "details": "Peer-reviewed journal publication.",
+                "activityDate": "2026-08-12",
+            },
+        )
+
+
+def seed_database(app=None, demo=True, quiet=False):
+    """Create baseline data.  Safe to call repeatedly."""
+    if app is None:
+        from flask import current_app
+
+        app = current_app._get_current_object()
+    if "mongo_db" not in app.extensions:
+        init_mongo(app)
+    db = app.extensions["mongo_db"]
+
+    _ensure_departments(db)
+    _ensure_years(db)
+    _ensure_categories(db)
+    _ensure_settings(db)
+    seed_ugc_rules(db)
+
+    if demo:
+        _ensure_user(
+            db,
+            name="Admin Officer",
+            employee_id="ADM001",
+            email="admin@college.edu",
+            role="admin",
+            department_code=None,
+            designation="System Administrator",
+            password=DEMO_PASSWORD,
+        )
+        _ensure_user(
+            db,
+            name="Dr. Sunita Deshmukh",
+            employee_id="FAC100",
+            email="hod@college.edu",
+            role="hod",
+            department_code="CSE",
+            designation="Associate Professor & Head",
+            password=DEMO_PASSWORD,
+        )
+        _ensure_user(
+            db,
+            name="Dr. Ramesh Sharma",
+            employee_id="FAC101",
+            email="faculty@college.edu",
+            role="faculty",
+            department_code="CSE",
+            designation="Associate Professor",
+            password=DEMO_PASSWORD,
+        )
+        _ensure_user(
+            db,
+            name="Prof. Anjali Mehta",
+            employee_id="FAC102",
+            email="faculty2@college.edu",
+            role="faculty",
+            department_code="CSE",
+            designation="Assistant Professor",
+            password=DEMO_PASSWORD,
+        )
+        _ensure_user(
+            db,
+            name="Dr. Vivek Kulkarni",
+            employee_id="FAC103",
+            email="faculty3@college.edu",
+            role="faculty",
+            department_code="ECE",
+            designation="Assistant Professor",
+            password=DEMO_PASSWORD,
+        )
+        _seed_demo_activities(db)
+
+    if not quiet:
+        print("MongoDB seed complete.")
+        print(f"Database: {db.name}")
+        if demo:
+            print(f"Demo password for all seeded accounts: {DEMO_PASSWORD}")
+            print("  admin@college.edu (admin), hod@college.edu (hod), faculty@college.edu (faculty)")
+    return db
+
+
+def main():
+    from app import create_app
+
+    app = create_app("development")
     with app.app_context():
-        db.create_all()
-        print("Seeding baseline data (no scoring values are seeded)...")
-
-        cse = _ensure_department(
-            "Computer Science and Engineering",
-            "CSE",
-            "Department of Computer Science and Engineering",
-        )
-        ece = _ensure_department(
-            "Electronics and Communication Engineering",
-            "ECE",
-            "Department of Electronics and Communication Engineering",
-        )
-        me = _ensure_department(
-            "Mechanical Engineering",
-            "ME",
-            "Department of Mechanical Engineering",
-        )
-        it = _ensure_department(
-            "Information Technology", "IT", "Department of Information Technology"
-        )
-
-        current_start = date.today().year if date.today().month >= 6 else date.today().year - 1
-        year_specs = [
-            (f"{current_start - 1}-{current_start}", current_start - 1, False),
-            (f"{current_start}-{current_start + 1}", current_start, True),
-        ]
-        for label, start_year, is_active in year_specs:
-            existing = AcademicYear.query.filter_by(year_label=label).first()
-            if not existing:
-                db.session.add(
-                    AcademicYear(
-                        year_label=label,
-                        start_date=date(start_year, 6, 1),
-                        end_date=date(start_year + 1, 5, 31),
-                        is_active=is_active,
-                    )
-                )
-        if not AcademicYear.query.filter_by(is_active=True).first():
-            latest = AcademicYear.query.order_by(AcademicYear.start_date.desc()).first()
-            if latest:
-                latest.is_active = True
-
-        categories = [
-            (
-                "CATEGORY_I",
-                "Teaching, Learning and Evaluation",
-                "Teaching workload, learning materials, innovation, curriculum, "
-                "examination duties, evaluation and student mentoring.",
-                80.0,
-                75.0,
-            ),
-            (
-                "CATEGORY_II",
-                "Co-curricular, Extension and Professional Development",
-                "Extension and community activities, NSS/NCC, workshops, FDPs, "
-                "seminars, conferences and institutional responsibilities.",
-                50.0,
-                15.0,
-            ),
-            (
-                "CATEGORY_III",
-                "Research and Academic Contributions",
-                "Publications, books and chapters, patents, projects, research "
-                "guidance, conference presentations, awards and consultancy.",
-                None,
-                30.0,
-            ),
-        ]
-        cat_map = {}
-        for code, name, description, max_cap, min_req in categories:
-            cat = ActivityCategory.query.filter_by(category_code=code).first()
-            if not cat:
-                cat = ActivityCategory(
-                    category_code=code,
-                    name=name,
-                    description=description,
-                    max_score_limit=max_cap,
-                    min_score_required=min_req,
-                )
-                db.session.add(cat)
-                db.session.flush()
-            cat_map[code] = cat
-
-        ugc_rules = [
-            # Category I - Teaching, Learning and Evaluation
-            (
-                "CATEGORY_I",
-                "LECTURES_AND_TEACHING",
-                "RULE_UGC_CAT1_LECTURES",
-                "Lectures, seminars, tutorials, practicals, contact hours",
-                1.0,
-                50.0,
-                "per_hour",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "TEACHING_MATERIALS",
-                "RULE_UGC_CAT1_MATERIALS",
-                "Preparation and imparting of knowledge / instruction as per curriculum",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "INNOVATIVE_TEACHING_METHODS",
-                "RULE_UGC_CAT1_INNOVATION",
-                "Use of participatory and innovative teaching-learning methodologies",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "CURRICULUM_DEVELOPMENT",
-                "RULE_UGC_CAT1_CURRICULUM",
-                "Curriculum enrichment and development of syllabus",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "EXAMINATION_DUTIES",
-                "RULE_UGC_CAT1_EXAMS",
-                "Examination duties (invigilation, question paper setting, evaluation)",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "EVALUATION_AND_ASSESSMENT",
-                "RULE_UGC_CAT1_EVALUATION",
-                "Continuous assessment, evaluation and grading duties",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "STUDENT_MENTORING",
-                "RULE_UGC_CAT1_MENTORING",
-                "Student mentoring, counselling and remedial classes",
-                5.0,
-                10.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_I",
-                "OTHER_TEACHING_ACTIVITIES",
-                "RULE_UGC_CAT1_OTHER",
-                "Other approved teaching and evaluation activities",
-                5.0,
-                10.0,
-                "per_unit",
-                {},
-            ),
-            # Category II - Co-curricular, Extension and Professional Development
-            (
-                "CATEGORY_II",
-                "EXTENSION_ACTIVITIES",
-                "RULE_UGC_CAT2_EXTENSION",
-                "Extension and social outreach activities",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "COMMUNITY_ENGAGEMENT",
-                "RULE_UGC_CAT2_COMMUNITY",
-                "Community work and societal engagement",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "NSS_NCC_ACTIVITIES",
-                "RULE_UGC_CAT2_NSS_NCC",
-                "NSS / NCC officer duties and youth development",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "WORKSHOPS",
-                "RULE_UGC_CAT2_WORKSHOPS",
-                "Workshops and symposiums attended / organized",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "FACULTY_DEVELOPMENT_PROGRAMMES",
-                "RULE_UGC_CAT2_FDP",
-                "Faculty Development Programmes (one/two-week FDPs / refresher courses)",
-                15.0,
-                30.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "SEMINARS_AND_CONFERENCES",
-                "RULE_UGC_CAT2_SEMINARS",
-                "Seminars, conferences, and training courses",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "PROFESSIONAL_DEVELOPMENT",
-                "RULE_UGC_CAT2_PROF_DEV",
-                "Professional development and continuing education",
-                10.0,
-                20.0,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_II",
-                "INSTITUTIONAL_RESPONSIBILITIES",
-                "RULE_UGC_CAT2_INST_RESP",
-                "Institutional responsibilities, committee work, IQAC, admissions",
-                10.0,
-                25.0,
-                "per_unit",
-                {},
-            ),
-            # Category III - Research and Academic Contributions
-            (
-                "CATEGORY_III",
-                "RESEARCH_PUBLICATIONS",
-                "RULE_UGC_CAT3_PUBS",
-                "Research publications in refereed / peer-reviewed journals",
-                25.0,
-                None,
-                "per_paper",
-                {
-                    "sole author": 1.0,
-                    "first author": 0.7,
-                    "corresponding author": 0.7,
-                    "co-author": 0.3,
-                },
-            ),
-            (
-                "CATEGORY_III",
-                "BOOKS_AND_CHAPTERS",
-                "RULE_UGC_CAT3_BOOKS",
-                "Books authored or chapters contributed to edited volumes",
-                10.0,
-                None,
-                "per_book",
-                {"sole author": 1.0, "co-author": 0.5},
-            ),
-            (
-                "CATEGORY_III",
-                "RESEARCH_PAPERS",
-                "RULE_UGC_CAT3_PAPERS",
-                "Conference proceedings full papers / indexed papers",
-                15.0,
-                None,
-                "per_paper",
-                {
-                    "sole author": 1.0,
-                    "first author": 0.7,
-                    "corresponding author": 0.7,
-                    "co-author": 0.3,
-                },
-            ),
-            (
-                "CATEGORY_III",
-                "PATENTS",
-                "RULE_UGC_CAT3_PATENTS",
-                "Patents granted / published (national / international)",
-                30.0,
-                None,
-                "per_patent",
-                {"sole inventor": 1.0, "co-inventor": 0.6},
-            ),
-            (
-                "CATEGORY_III",
-                "RESEARCH_PROJECTS",
-                "RULE_UGC_CAT3_PROJECTS",
-                "Sponsored research projects completed / ongoing",
-                20.0,
-                None,
-                "per_project",
-                {},
-            ),
-            (
-                "CATEGORY_III",
-                "RESEARCH_GUIDANCE",
-                "RULE_UGC_CAT3_GUIDANCE",
-                "Research guidance: Ph.D. awarded / thesis submitted / M.Phil.",
-                10.0,
-                None,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_III",
-                "CONFERENCE_PRESENTATIONS",
-                "RULE_UGC_CAT3_CONF",
-                "Papers presented in international / national conferences",
-                5.0,
-                None,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_III",
-                "RESEARCH_AWARDS",
-                "RULE_UGC_CAT3_AWARDS",
-                "Academic / research awards and fellowship recognitions",
-                15.0,
-                None,
-                "per_unit",
-                {},
-            ),
-            (
-                "CATEGORY_III",
-                "CONSULTANCY",
-                "RULE_UGC_CAT3_CONSULTANCY",
-                "Consultancy projects undertaken for industry / government",
-                10.0,
-                None,
-                "per_project",
-                {},
-            ),
-            (
-                "CATEGORY_III",
-                "OTHER_RESEARCH_CONTRIBUTIONS",
-                "RULE_UGC_CAT3_OTHER",
-                "Other approved research contributions",
-                5.0,
-                None,
-                "per_unit",
-                {},
-            ),
-        ]
-        for cat_code, act_type, rule_code, desc, base_score, max_cap, unit, weights in ugc_rules:
-            if not APIScoringRule.query.filter_by(rule_code=rule_code).first():
-                cat = cat_map.get(cat_code)
-                if cat:
-                    db.session.add(
-                        APIScoringRule(
-                            category_id=cat.id,
-                            activity_type=act_type,
-                            rule_code=rule_code,
-                            description=desc,
-                            base_score=base_score,
-                            max_score_per_activity=max_cap,
-                            scoring_unit=unit,
-                            author_role_weights=weights if weights else None,
-                            rule_version="UGC-REGULATION-2018-V1",
-                            is_active=True,
-                        )
-                    )
-
-        admin_password = os.getenv("SEED_ADMIN_PASSWORD", "AdminDemo123!")
-        hod_password = os.getenv("SEED_HOD_PASSWORD", "HodDemo123!")
-        faculty_password = os.getenv("SEED_FACULTY_PASSWORD", "FacultyDemo123!")
-
-        admin = _ensure_user(
-            "admin", "admin@college.example", "admin", admin_password, department=None
-        )
-        hod = _ensure_user(
-            "hod_cse", "hod.cse@college.example", "hod", hod_password, cse
-        )
-        faculty = _ensure_user(
-            "faculty_demo",
-            "faculty.demo@college.example",
-            "faculty",
-            faculty_password,
-            cse,
-        )
-
-        if not faculty.faculty_profile:
-            profile = FacultyProfile(
-                user_id=faculty.id,
-                employee_id="DEMO-CSE-001",
-                department_id=cse.id,
-                designation="Assistant Professor",
-                first_name="Demo",
-                last_name="Faculty",
-                date_of_birth=date(1988, 5, 20),
-                gender="Prefer not to say",
-                date_of_joining=date(2019, 8, 1),
-                contact_number="+91-9000000000",
-                alternate_email=None,
-                address="Demo address",
-                research_interests="Replace with actual research interests",
-                professional_memberships="Replace with memberships",
-                subjects_handled="Replace with subjects",
-            )
-            db.session.add(profile)
-            db.session.flush()
-            db.session.add(
-                Qualification(
-                    faculty_profile_id=profile.id,
-                    degree="Ph.D.",
-                    specialization="Computer Science",
-                    institution="Sample University",
-                    board_university="Sample University",
-                    year_of_passing=2018,
-                    percentage_or_cgpa=None,
-                )
-            )
-            db.session.add(
-                WorkExperience(
-                    faculty_profile_id=profile.id,
-                    organization="Sample College",
-                    designation="Assistant Professor",
-                    experience_type="teaching",
-                    from_date=date(2019, 8, 1),
-                    to_date=None,
-                    is_current=True,
-                    description="Teaching and research duties.",
-                )
-            )
-
-        settings = {
-            "institution_name": ("Sample College", "Institution display name."),
-            "api_guideline_reference": (
-                "",
-                "Reference number/date of the officially approved API guidelines.",
-            ),
-            "official_score_note": (
-                "Official score includes only HOD-approved activities.",
-                "Note displayed with official API calculations.",
-            ),
-        }
-        for key, (value, description) in settings.items():
-            if not db.session.get(SystemSetting, key):
-                db.session.add(
-                    SystemSetting(
-                        key=key, value=value, description=description, updated_by_user_id=admin.id
-                    )
-                )
-
-        db.session.commit()
-        print("Baseline data and UGC Regulation 2018 template scoring rules created.")
-        print("Demo accounts (change these passwords immediately):")
-        print(f"  Admin   : admin / {admin_password}")
-        print(f"  HOD     : hod_cse / {hod_password}")
-        print(f"  Faculty : faculty_demo / {faculty_password}")
-        print("Standard UGC Regulation 2018 template rules and category caps are initialized.")
-        print("Administrators can customize rules via /api/admin/rules and category caps via /api/admin/categories.")
+        seed_database(app=app, demo=True)
 
 
 if __name__ == "__main__":
-    seed_database()
+    main()

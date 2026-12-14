@@ -1,31 +1,20 @@
+"""Application factory for the MongoDB-backed Faculty Profile Builder API."""
+from __future__ import annotations
+
 import os
 
+from bson import ObjectId
 from flask import Flask, jsonify, request
-from flask_jwt_extended import get_jwt, get_jwt_identity
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from flask_jwt_extended import get_jwt_identity
 from werkzeug.exceptions import HTTPException
 
 from app.config import config_by_name
-from app.extensions import cors, db, jwt, migrate
-from app.routes import (
-    activity_bp,
-    admin_bp,
-    auth_bp,
-    calculation_bp,
-    compat_bp,
-    document_bp,
-    faculty_bp,
-    hod_bp,
-)
+from app.db import get_db, init_mongo
+from app.errors import ApiError
+from app.extensions import cors, jwt
 
 
 def create_app(config_name=None):
-    """Application factory.
-
-    The factory keeps every extension bound to a single app instance, which
-    makes the application straightforward to test and deploy.
-    """
     if config_name is None:
         config_name = os.getenv("FLASK_ENV", "development")
 
@@ -34,55 +23,44 @@ def create_app(config_name=None):
     app.config.from_object(config_class)
     app.json.sort_keys = False
 
-    if not app.config.get("SQLALCHEMY_DATABASE_URI"):
-        raise RuntimeError(
-            "Database configuration is missing. Set DATABASE_URL, or set "
-            "DB_USER, DB_PASSWORD, DB_HOST, DB_PORT and DB_NAME in .env."
-        )
-
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
-    db.init_app(app)
-    migrate.init_app(app, db)
+    # MongoDB is the only application database.  Indexes are created here so a
+    # fresh database is immediately safe for concurrent requests.
+    init_mongo(app)
+
     jwt.init_app(app)
-    origins = app.config.get("CORS_ORIGINS", "*")
-    if isinstance(origins, str) and "," in origins:
-        origins = [o.strip() for o in origins.split(",") if o.strip()]
+    origins = app.config.get("CORS_ORIGINS") or ["*"]
+    if isinstance(origins, str):
+        origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
     cors.init_app(
         app,
         resources={r"/api/*": {"origins": origins}},
         allow_headers=["Authorization", "Content-Type", "Accept"],
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        expose_headers=["Content-Disposition"],
     )
 
-    # Importing models registers all tables with SQLAlchemy metadata.
-    from app import models  # noqa: F401
-    from app.models.user import TokenBlocklist, User
-
+    # ------------------------------------------------------------------ JWT
     @jwt.user_lookup_loader
     def user_lookup_callback(_jwt_header, jwt_data):
         identity = jwt_data.get("sub")
         try:
-            return db.session.get(User, int(identity))
-        except (TypeError, ValueError):
+            return get_db().users.find_one({"_id": ObjectId(str(identity))})
+        except Exception:  # noqa: BLE001
             return None
 
     @jwt.token_in_blocklist_loader
     def check_if_token_revoked(_jwt_header, jwt_payload):
-        """Reject revoked tokens and tokens belonging to inactive users."""
+        db = get_db()
         jti = jwt_payload.get("jti")
+        if jti and db.token_blocklist.find_one({"jti": jti}):
+            return True
         try:
-            if jti and db.session.get(TokenBlocklist, jti):
-                return True
-            user = db.session.get(User, int(jwt_payload.get("sub")))
-            return not user or not user.is_active
-        except (TypeError, ValueError):
+            user = db.users.find_one({"_id": ObjectId(str(jwt_payload.get("sub")))})
+        except Exception:  # noqa: BLE001
             return True
-        except Exception:
-            # During ``flask db upgrade`` no request token is involved.  If
-            # the blocklist table is temporarily unavailable, fail closed.
-            db.session.rollback()
-            return True
+        return not user or not user.get("is_active", True)
 
     @jwt.unauthorized_loader
     def unauthorized_callback(_reason):
@@ -95,21 +73,30 @@ def create_app(config_name=None):
 
     @jwt.invalid_token_loader
     def invalid_token_callback(_reason):
-        return jsonify(
-            {"success": False, "message": "Invalid access token."}
-        ), 401
+        return jsonify({"success": False, "message": "Invalid access token."}), 401
 
     @jwt.expired_token_loader
     def expired_token_callback(_jwt_header, _jwt_payload):
         return jsonify(
-            {"success": False, "message": "Access token has expired. Please log in again."}
+            {
+                "success": False,
+                "message": "Access token has expired. Please log in again.",
+            }
         ), 401
 
     @jwt.revoked_token_loader
     def revoked_token_callback(_jwt_header, _jwt_payload):
         return jsonify(
-            {"success": False, "message": "Access token has been revoked. Please log in again."}
+            {
+                "success": False,
+                "message": "Access token has been revoked. Please log in again.",
+            }
         ), 401
+
+    # --------------------------------------------------------------- errors
+    @app.errorhandler(ApiError)
+    def handle_api_error(error):
+        return jsonify(error.to_dict()), error.status_code
 
     @app.errorhandler(400)
     def bad_request(_error):
@@ -129,7 +116,10 @@ def create_app(config_name=None):
     def request_entity_too_large(_error):
         max_mb = app.config.get("MAX_CONTENT_LENGTH", 16 * 1024 * 1024) // (1024 * 1024)
         return jsonify(
-            {"success": False, "message": f"File exceeds the maximum size of {max_mb} MB."}
+            {
+                "success": False,
+                "message": f"File exceeds the maximum size of {max_mb} MB.",
+            }
         ), 413
 
     @app.errorhandler(415)
@@ -141,17 +131,6 @@ def create_app(config_name=None):
             }
         ), 415
 
-    @app.errorhandler(IntegrityError)
-    def handle_integrity_error(error):
-        db.session.rollback()
-        app.logger.warning("Database integrity error: %s", error)
-        return jsonify(
-            {
-                "success": False,
-                "message": "The request conflicts with existing or referenced data.",
-            }
-        ), 409
-
     @app.errorhandler(HTTPException)
     def handle_http_exception(error):
         return jsonify(
@@ -160,7 +139,6 @@ def create_app(config_name=None):
 
     @app.errorhandler(Exception)
     def handle_unexpected_exception(error):
-        db.session.rollback()
         app.logger.exception("Unhandled application error on %s", request.path)
         return jsonify(
             {"success": False, "message": "An internal server error occurred."}
@@ -173,23 +151,39 @@ def create_app(config_name=None):
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
 
-    # Blueprints
+    # ----------------------------------------------------------- blueprints
+    from app.routes import (
+        activities_bp,
+        admin_bp,
+        auth_bp,
+        documents_bp,
+        faculty_bp,
+        hod_bp,
+        notifications_bp,
+        reference_bp,
+        reports_bp,
+        scores_bp,
+    )
+
     app.register_blueprint(auth_bp)
     app.register_blueprint(faculty_bp)
-    app.register_blueprint(activity_bp)
-    app.register_blueprint(document_bp)
+    app.register_blueprint(activities_bp)
+    app.register_blueprint(documents_bp)
+    app.register_blueprint(scores_bp)
     app.register_blueprint(hod_bp)
     app.register_blueprint(admin_bp)
-    app.register_blueprint(calculation_bp)
-    app.register_blueprint(compat_bp)
+    app.register_blueprint(reports_bp)
+    app.register_blueprint(notifications_bp)
+    app.register_blueprint(reference_bp)
 
     @app.get("/")
     def root():
         return jsonify(
             {
                 "success": True,
-                "system": "Faculty Profile Builder with Automated API Calculation System",
-                "version": "1.0.0",
+                "system": app.config.get("APP_NAME"),
+                "version": "2.0.0",
+                "database": "mongodb",
                 "status": "operational",
                 "documentation": "/api/docs",
             }
@@ -198,18 +192,19 @@ def create_app(config_name=None):
     @app.get("/health")
     def health_check():
         try:
-            db.session.execute(text("SELECT 1"))
-            return jsonify({"status": "healthy", "database": "connected"}), 200
-        except Exception:
-            db.session.rollback()
+            app.extensions["mongo_client"].admin.command("ping")
+            return jsonify(
+                {
+                    "status": "healthy",
+                    "database": "mongodb",
+                    "database_name": app.config["MONGODB_DB"],
+                }
+            ), 200
+        except Exception:  # noqa: BLE001
             return jsonify({"status": "unhealthy", "database": "disconnected"}), 503
 
     @app.get("/api/docs")
     def api_documentation():
-        """Small machine-readable endpoint catalogue.
-
-        The complete hands-on documentation is in README.md.
-        """
         endpoints = []
         for rule in sorted(app.url_map.iter_rules(), key=lambda item: item.rule):
             if rule.endpoint == "static" or rule.rule.startswith("/static"):
@@ -227,13 +222,13 @@ def create_app(config_name=None):
             }
         ), 200
 
-    @app.shell_context_processor
-    def shell_context():
-        from app import models as model_module
+    # -------------------------------------------------------------- seeding
+    if app.config.get("AUTO_SEED"):
+        try:
+            from seed import seed_database
 
-        context = {"db": db}
-        for name in model_module.__all__:
-            context[name] = getattr(model_module, name)
-        return context
+            seed_database(app=app, demo=True, quiet=True)
+        except Exception:  # noqa: BLE001
+            app.logger.exception("Automatic development seed failed")
 
     return app

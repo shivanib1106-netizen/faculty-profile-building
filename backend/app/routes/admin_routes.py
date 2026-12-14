@@ -1,1045 +1,741 @@
+"""Administrator routes."""
+from __future__ import annotations
+
 import re
+import secrets
 
-from flask import Blueprint, jsonify, request
-from sqlalchemy import func
+from bson import ObjectId
+from flask import Blueprint, jsonify, request, send_file
+from flask_jwt_extended import jwt_required
+from werkzeug.security import generate_password_hash
 
-from app.extensions import db
-from app.models.academic_year import AcademicYear
-from app.models.activity import AcademicActivity
-from app.models.api_score import APICalculationHistory
-from app.models.audit_log import AuditLog
-from app.models.department import Department
-from app.models.faculty import FacultyProfile
-from app.models.scoring_rule import APIScoringRule, ActivityCategory
-from app.models.system_setting import SystemSetting
-from app.models.user import User
-from app.services.audit_service import AuditService
-from app.utils.decorators import get_current_authenticated_user, role_required
-from app.utils.validators import (
-    parse_bool,
-    parse_date,
-    parse_int,
-    validate_date_range,
-    validate_email,
-    validate_number,
-    validate_password,
-    validate_required_fields,
-    validate_username,
+from app.db import get_db
+from app.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from app.serializers import (
+    audit_dict,
+    category_dict,
+    department_dict,
+    rule_dict,
+    year_dict,
 )
+from app.services.activity_service import resolve_year
+from app.services.calculation_service import dashboard_score, get_settings
+from app.services.reports import build_institution_report, render_pdf
+from app.services.ugc_rules import FRAMEWORK_ID, RULE_VERSION, seed_ugc_rules
+from app.utils.activity_log import write_audit
+from app.utils.auth import current_user, lookup_department, role_required, user_public as _user_public
+from app.utils.helpers import (
+    clean_str,
+    date_to_bson,
+    now_utc,
+    parse_date,
+    serialize,
+    validate_email,
+)
+from app.utils.responses import json_body, success
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
+INSTITUTION_REPORT_TYPES = {
+    "institution-summary",
+    "faculty-api",
+    "category-wise",
+    "verification",
+}
 
-def _audit(admin, action, entity, target_id, details=None):
-    AuditService.log_action(
-        user_id=admin.id if admin else None,
-        action=action,
-        target_entity=entity,
-        target_id=target_id,
-        details=details,
+
+def _user_with_department(user, db=None):
+    db = db if db is not None else get_db()
+    department = None
+    if user.get("department_id"):
+        department = db.departments.find_one({"_id": user["department_id"]})
+    payload = _user_public(user, department)
+    payload["departmentId"] = str(user.get("department_id")) if user.get("department_id") else None
+    payload["institutionName"] = user.get("institution_name")
+    return payload
+
+
+def _department_for(value, db=None):
+    db = db if db is not None else get_db()
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    try:
+        found = db.departments.find_one({"_id": ObjectId(text)})
+        if found:
+            return found
+    except Exception:  # noqa: BLE001
+        pass
+    found = db.departments.find_one(
+        {
+            "$or": [
+                {"name": {"$regex": f"^{re.escape(text)}$", "$options": "i"}},
+                {"code": {"$regex": f"^{re.escape(text)}$", "$options": "i"}},
+            ]
+        }
+    )
+    return found
+
+
+# ------------------------------------------------------------------- metrics
+@admin_bp.get("/metrics")
+@jwt_required()
+@role_required("admin")
+def metrics():
+    db = get_db()
+    year = resolve_year(None, db)
+    logs = list(db.audit_logs.find({}).sort([("timestamp", -1)]).limit(8))
+    return jsonify(
+        {
+            "totalUsers": db.users.count_documents({}),
+            "totalFaculty": db.users.count_documents({"role": "faculty"}),
+            "totalDepartments": db.departments.count_documents({}),
+            "totalActivities": db.activities.count_documents({}),
+            "pendingApprovals": db.activities.count_documents({"status": "Pending"}),
+            "activeAcademicYear": (year or {}).get("year_label"),
+            "systemActivitySummary": [
+                {
+                    "id": str(item["_id"]),
+                    "action": (item.get("action") or "Action").replace("_", " ").title(),
+                    "target": item.get("target") or "System",
+                    "time": serialize(item.get("timestamp")),
+                }
+                for item in logs
+            ],
+        }
     )
 
 
-# ----------------------------- USERS -----------------------------
+# --------------------------------------------------------------------- users
 @admin_bp.get("/users")
+@jwt_required()
 @role_required("admin")
 def list_users():
-    query = User.query
-    role = request.args.get("role")
-    if role:
-        normalized_role = role.lower().strip()
-        if normalized_role not in {"faculty", "hod", "admin"}:
-            return jsonify({"success": False, "message": "Invalid role filter."}), 400
-        query = query.filter_by(role=normalized_role)
+    db = get_db()
+    users = list(db.users.find({}).sort([("role", 1), ("name", 1)]))
+    return jsonify([_user_with_department(user, db) for user in users])
 
-    department_id = request.args.get("department_id")
-    if department_id:
-        parsed, error = parse_int(department_id, "department_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        query = query.filter_by(department_id=parsed)
 
-    search = (request.args.get("search") or "").strip()
-    if search:
-        query = query.filter(
-            (func.lower(User.username).contains(search.lower()))
-            | (func.lower(User.email).contains(search.lower()))
-        )
+def _validate_role(value, default="faculty"):
+    role = clean_str(value, "Role", max_length=20).lower() or default
+    if role not in {"faculty", "hod", "admin"}:
+        raise ValidationError("Role must be faculty, hod or admin.")
+    return role
 
-    users = query.order_by(User.created_at.desc()).all()
-    response = []
-    for user in users:
-        item = user.to_dict()
-        item["profile"] = (
-            user.faculty_profile.to_dict(include_relations=False)
-            if user.faculty_profile
-            else None
-        )
-        response.append(item)
-    return jsonify({"success": True, "count": len(response), "users": response}), 200
+
+def _unique_user_fields(db, email, employee_id, exclude_id=None):
+    query = {"$or": [{"email": email}, {"employee_id": employee_id}]}
+    if exclude_id:
+        query["_id"] = {"$ne": exclude_id}
+    existing = db.users.find_one(query)
+    if existing:
+        if existing.get("email") == email:
+            raise ConflictError("An account with this email already exists.")
+        raise ConflictError("An account with this employee ID already exists.")
+
+
+def _ensure_profile(user, db):
+    profile = db.faculty_profiles.find_one({"user_id": user["_id"]})
+    name = user.get("name") or user.get("username") or ""
+    parts = name.split(" ", 1)
+    now = now_utc()
+    values = {
+        "employee_id": user.get("employee_id"),
+        "first_name": parts[0],
+        "last_name": parts[1] if len(parts) > 1 else "",
+        "department_id": user.get("department_id"),
+        "designation": user.get("designation"),
+        "updated_at": now,
+    }
+    if profile:
+        db.faculty_profiles.update_one({"_id": profile["_id"]}, {"$set": values})
+        return db.faculty_profiles.find_one({"_id": profile["_id"]})
+    values.update(
+        {
+            "user_id": user["_id"],
+            "discipline_group": "science",
+            "created_at": now,
+        }
+    )
+    values["_id"] = db.faculty_profiles.insert_one(values).inserted_id
+    return values
 
 
 @admin_bp.post("/users")
+@jwt_required()
 @role_required("admin")
-def create_user_by_admin():
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    required = ["username", "email", "password", "role"]
-    valid, missing = validate_required_fields(data, required)
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing fields: {', '.join(missing)}"}
-        ), 400
+def create_user():
+    actor = current_user()
+    data = json_body()
+    db = get_db()
+    name = clean_str(data.get("name"), "Full name", required=True, max_length=150)
+    employee_id = clean_str(data.get("employeeId") or data.get("employee_id"), "Employee ID", required=True, max_length=40).upper()
+    email = validate_email(data.get("email"))
+    role = _validate_role(data.get("role"))
+    phone = clean_str(data.get("phone"), "Phone", max_length=30)
+    designation = clean_str(data.get("designation"), "Designation", max_length=120)
+    department = _department_for(data.get("departmentId") or data.get("department"))
+    if role != "admin" and not department:
+        raise ValidationError("Select a department for this role.")
+    if role == "admin":
+        department = None
+    _unique_user_fields(db, email, employee_id)
 
-    username = str(data["username"]).strip()
-    email = str(data["email"]).strip().lower()
-    role = str(data["role"]).strip().lower()
-    if not validate_username(username):
-        return jsonify({"success": False, "message": "Invalid username format."}), 400
-    if not validate_email(email):
-        return jsonify({"success": False, "message": "Invalid email format."}), 400
-    if role not in {"faculty", "hod", "admin"}:
-        return jsonify({"success": False, "message": "Invalid role."}), 400
-    password_valid, password_error = validate_password(data["password"])
-    if not password_valid:
-        return jsonify({"success": False, "message": password_error}), 400
+    temporary = None
+    password = clean_str(data.get("password"), "Password", max_length=128)
+    if password and len(password) < 8:
+        raise ValidationError("Password must be at least 8 characters long.")
+    if not password:
+        temporary = secrets.token_urlsafe(9)
+        password = temporary
 
-    if User.query.filter(func.lower(User.username) == username.lower()).first():
-        return jsonify({"success": False, "message": "Username already exists."}), 409
-    if User.query.filter(func.lower(User.email) == email).first():
-        return jsonify({"success": False, "message": "Email already registered."}), 409
-
-    department_id = data.get("department_id")
-    if department_id is not None:
-        department_id, error = parse_int(department_id, "department_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        if not db.session.get(Department, department_id):
-            return jsonify({"success": False, "message": "Invalid department_id."}), 400
-    if role in {"hod", "faculty"} and not department_id:
-        return jsonify(
-            {"success": False, "message": "department_id is required for faculty and HOD accounts."}
-        ), 400
-
-    user = User(
-        username=username,
-        email=email,
-        role=role,
-        department_id=department_id,
-        is_active=True,
-    )
-    user.set_password(data["password"])
-    db.session.add(user)
-    db.session.commit()
-    _audit(admin, "ADMIN_CREATED_USER", "User", user.id, f"Created {role} {username}.")
-    return jsonify(
-        {"success": True, "message": "User created.", "user": user.to_dict()}
-    ), 201
+    now = now_utc()
+    doc = {
+        "name": name,
+        "username": employee_id.lower(),
+        "employee_id": employee_id,
+        "email": email,
+        "phone": phone,
+        "role": role,
+        "department_id": department["_id"] if department else None,
+        "designation": designation,
+        "password_hash": generate_password_hash(password),
+        "is_active": True,
+        "institution_name": get_settings(db).get("institution_name"),
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.users.insert_one(doc).inserted_id
+    if role in {"faculty", "hod"}:
+        _ensure_profile(doc, db)
+    write_audit(actor, "USER_CREATED", f"{name} ({employee_id})", {"role": role})
+    payload = _user_with_department(doc, db)
+    if temporary:
+        payload["temporaryPassword"] = temporary
+    message = "User account created."
+    if temporary:
+        message = "User account created. A temporary password was generated."
+    return success(payload, message, 201)
 
 
-@admin_bp.route("/users/<int:user_id>", methods=["GET", "PUT", "DELETE"])
+@admin_bp.put("/users/<user_id>")
+@jwt_required()
 @role_required("admin")
-def manage_user(user_id):
-    admin = get_current_authenticated_user()
-    user = db.session.get(User, user_id)
+def update_user(user_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        user = db.users.find_one({"_id": ObjectId(str(user_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid user id.") from exc
     if not user:
-        return jsonify({"success": False, "message": "User not found."}), 404
+        raise NotFoundError("User not found.")
+    data = json_body()
 
-    if request.method == "GET":
-        item = user.to_dict()
-        item["profile"] = (
-            user.faculty_profile.to_dict(include_relations=True)
-            if user.faculty_profile
-            else None
+    name = clean_str(data.get("name", user.get("name")), "Full name", required=True, max_length=150)
+    employee_id = clean_str(
+        data.get("employeeId", user.get("employee_id")), "Employee ID", required=True, max_length=40
+    ).upper()
+    email = validate_email(data.get("email") or user.get("email"))
+    role = _validate_role(data.get("role", user.get("role")))
+    department = _department_for(data.get("departmentId") or data.get("department") or user.get("department_id"))
+    if role != "admin" and not department:
+        raise ValidationError("Select a department for this role.")
+    if role == "admin":
+        department = None
+    _unique_user_fields(db, email, employee_id, exclude_id=user["_id"])
+
+    updates = {
+        "name": name,
+        "username": employee_id.lower(),
+        "employee_id": employee_id,
+        "email": email,
+        "role": role,
+        "phone": clean_str(data.get("phone", user.get("phone")), "Phone", max_length=30),
+        "designation": clean_str(data.get("designation", user.get("designation")), "Designation", max_length=120),
+        "department_id": department["_id"] if department else None,
+        "updated_at": now_utc(),
+    }
+    password = clean_str(data.get("password"), "Password", max_length=128)
+    if password:
+        if len(password) < 8:
+            raise ValidationError("Password must be at least 8 characters long.")
+        updates["password_hash"] = generate_password_hash(password)
+    db.users.update_one({"_id": user["_id"]}, {"$set": updates})
+    user = db.users.find_one({"_id": user["_id"]})
+    if role in {"faculty", "hod"}:
+        _ensure_profile(user, db)
+    elif user.get("role") == "admin":
+        db.faculty_profiles.update_one(
+            {"user_id": user["_id"]}, {"$set": {"department_id": None, "updated_at": now_utc()}}
         )
-        return jsonify({"success": True, "user": item}), 200
-
-    if request.method == "DELETE":
-        if user.id == admin.id:
-            return jsonify(
-                {"success": False, "message": "You cannot delete your own account."}
-            ), 400
-        if user.role == "admin":
-            active_admins = User.query.filter_by(role="admin", is_active=True).count()
-            if active_admins <= 1:
-                return jsonify(
-                    {"success": False, "message": "The last active administrator cannot be deleted."}
-                ), 409
-        user.is_active = False
-        db.session.commit()
-        _audit(admin, "ADMIN_DEACTIVATED_USER", "User", user.id)
-        return jsonify(
-            {"success": True, "message": "User deactivated.", "user": user.to_dict()}
-        ), 200
-
-    data = request.get_json(silent=True) or {}
-    if not data:
-        return jsonify({"success": False, "message": "No update fields supplied."}), 400
-
-    if "role" in data:
-        role = str(data["role"]).strip().lower()
-        if role not in {"faculty", "hod", "admin"}:
-            return jsonify({"success": False, "message": "Invalid role."}), 400
-        if user.id == admin.id and role != "admin":
-            return jsonify(
-                {"success": False, "message": "You cannot remove your own administrator role."}
-            ), 400
-        if user.role == "admin" and role != "admin":
-            active_admins = User.query.filter_by(role="admin", is_active=True).count()
-            if active_admins <= 1:
-                return jsonify(
-                    {"success": False, "message": "The last active administrator cannot lose the role."}
-                ), 409
-        user.role = role
-
-    if "department_id" in data:
-        if data["department_id"] is None:
-            user.department_id = None
-        else:
-            department_id, error = parse_int(
-                data["department_id"], "department_id", minimum=1
-            )
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            if not db.session.get(Department, department_id):
-                return jsonify({"success": False, "message": "Invalid department_id."}), 400
-            user.department_id = department_id
-        if user.faculty_profile:
-            if user.department_id:
-                user.faculty_profile.department_id = user.department_id
-            else:
-                return jsonify(
-                    {"success": False, "message": "A faculty profile requires a department."}
-                ), 400
-
-    if "is_active" in data:
-        is_active = parse_bool(data["is_active"], user.is_active)
-        if user.id == admin.id and not is_active:
-            return jsonify(
-                {"success": False, "message": "You cannot deactivate your own account."}
-            ), 400
-        user.is_active = is_active
-
-    if "email" in data:
-        email = str(data["email"]).strip().lower()
-        if not validate_email(email):
-            return jsonify({"success": False, "message": "Invalid email."}), 400
-        duplicate = User.query.filter(
-            func.lower(User.email) == email, User.id != user.id
-        ).first()
-        if duplicate:
-            return jsonify({"success": False, "message": "Email already in use."}), 409
-        user.email = email
-
-    if "password" in data:
-        password_valid, password_error = validate_password(data["password"])
-        if not password_valid:
-            return jsonify({"success": False, "message": password_error}), 400
-        user.set_password(data["password"])
-
-    if user.role in {"faculty", "hod"} and not user.department_id:
-        return jsonify(
-            {"success": False, "message": "Faculty and HOD accounts require a department."}
-        ), 400
-
-    db.session.commit()
-    _audit(admin, "ADMIN_UPDATED_USER", "User", user.id)
-    return jsonify(
-        {"success": True, "message": "User updated.", "user": user.to_dict()}
-    ), 200
+    write_audit(actor, "USER_UPDATED", f"{name} ({employee_id})", {"role": role})
+    return success(_user_with_department(user, db), "User updated successfully.")
 
 
-# ----------------------------- DEPARTMENTS -----------------------------
-@admin_bp.route("/departments", methods=["GET", "POST"])
+@admin_bp.patch("/users/<user_id>/status")
+@jwt_required()
 @role_required("admin")
-def manage_departments():
-    if request.method == "GET":
-        departments = Department.query.order_by(Department.name.asc()).all()
-        return jsonify(
+def toggle_user_status(user_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        user = db.users.find_one({"_id": ObjectId(str(user_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid user id.") from exc
+    if not user:
+        raise NotFoundError("User not found.")
+    if user["_id"] == actor["_id"]:
+        raise ConflictError("You cannot deactivate your own administrator account.")
+    new_status = not user.get("is_active", True)
+    db.users.update_one(
+        {"_id": user["_id"]}, {"$set": {"is_active": new_status, "updated_at": now_utc()}}
+    )
+    user = db.users.find_one({"_id": user["_id"]})
+    write_audit(
+        actor,
+        "USER_STATUS_TOGGLED",
+        f"{user.get('name')} ({user.get('employee_id')})",
+        {"is_active": new_status},
+    )
+    return success(
+        _user_with_department(user, db),
+        f"User {'activated' if new_status else 'deactivated'} successfully.",
+    )
+
+
+@admin_bp.get("/faculty")
+@jwt_required()
+@role_required("admin")
+def faculty_management_list():
+    db = get_db()
+    year = resolve_year(None, db)
+    faculty = list(db.users.find({"role": "faculty"}).sort([("name", 1)]))
+    payload = []
+    for member in faculty:
+        department = lookup_department(member.get("department_id"))
+        query = {"faculty_id": member["_id"]}
+        if year:
+            query["academic_year_id"] = year["_id"]
+        activities = list(db.activities.find(query))
+        score = dashboard_score(member["_id"], year["_id"] if year else None, db)
+        payload.append(
             {
-                "success": True,
-                "departments": [department.to_dict() for department in departments],
+                "id": str(member["_id"]),
+                "name": member.get("name"),
+                "employeeId": member.get("employee_id"),
+                "email": member.get("email"),
+                "department": (department or {}).get("name"),
+                "departmentId": str(member["department_id"]) if member.get("department_id") else None,
+                "designation": member.get("designation"),
+                "status": "active" if member.get("is_active", True) else "inactive",
+                "totalActivities": len(activities),
+                "approvedActivities": sum(1 for item in activities if item.get("status") == "Approved"),
+                "pendingActivities": sum(1 for item in activities if item.get("status") == "Pending"),
+                "currentScore": (score or {}).get("overallScore", {}).get("finalAccepted"),
             }
-        ), 200
-
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    valid, missing = validate_required_fields(data, ["name", "code"])
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing fields: {', '.join(missing)}"}
-        ), 400
-
-    name = str(data["name"]).strip()
-    code = str(data["code"]).strip().upper()
-    if not re.fullmatch(r"[A-Z0-9_-]{2,20}", code):
-        return jsonify({"success": False, "message": "Invalid department code."}), 400
-    if Department.query.filter(
-        (func.lower(Department.name) == name.lower()) | (Department.code == code)
-    ).first():
-        return jsonify(
-            {"success": False, "message": "Department name or code already exists."}
-        ), 409
-
-    department = Department(name=name, code=code, description=data.get("description"))
-    db.session.add(department)
-    db.session.commit()
-    _audit(admin, "DEPARTMENT_CREATED", "Department", department.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Department created.",
-            "department": department.to_dict(),
-        }
-    ), 201
+        )
+    return jsonify(payload)
 
 
-@admin_bp.route("/departments/<int:department_id>", methods=["GET", "PUT", "DELETE"])
+# --------------------------------------------------------------- departments
+@admin_bp.get("/departments")
+@jwt_required()
 @role_required("admin")
-def department_detail_ops(department_id):
-    admin = get_current_authenticated_user()
-    department = db.session.get(Department, department_id)
+def list_departments():
+    db = get_db()
+    departments = list(db.departments.find({}).sort([("name", 1)]))
+    return jsonify([department_dict(item, db=db) for item in departments])
+
+
+def _department_values(data):
+    code = clean_str(data.get("code"), "Department code", required=True, max_length=20).upper()
+    name = clean_str(data.get("name"), "Department name", required=True, max_length=150)
+    hod = clean_str(
+        data.get("hod", data.get("hodName")), "HOD name", max_length=150
+    )
+    status = clean_str(data.get("activeStatus", data.get("status")), "Status", max_length=20) or "Active"
+    if status not in {"Active", "Inactive"}:
+        raise ValidationError("Department status must be Active or Inactive.")
+    return {
+        "code": code,
+        "name": name,
+        "hod_name": hod,
+        "description": clean_str(data.get("description"), "Description", max_length=1000),
+        "active_status": status,
+    }
+
+
+@admin_bp.post("/departments")
+@jwt_required()
+@role_required("admin")
+def create_department():
+    actor = current_user()
+    db = get_db()
+    values = _department_values(json_body())
+    existing = db.departments.find_one(
+        {"$or": [{"code": values["code"]}, {"name": values["name"]}]}
+    )
+    if existing:
+        raise ConflictError("A department with this code or name already exists.")
+    values["created_at"] = now_utc()
+    values["updated_at"] = now_utc()
+    values["_id"] = db.departments.insert_one(values).inserted_id
+    write_audit(actor, "DEPARTMENT_CREATED", f"{values['name']} ({values['code']})")
+    return success(department_dict(values, db=db), "Department created successfully.", 201)
+
+
+@admin_bp.put("/departments/<department_id>")
+@jwt_required()
+@role_required("admin")
+def update_department(department_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        department = db.departments.find_one({"_id": ObjectId(str(department_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid department id.") from exc
     if not department:
-        return jsonify({"success": False, "message": "Department not found."}), 404
-
-    if request.method == "GET":
-        return jsonify({"success": True, "department": department.to_dict()}), 200
-
-    if request.method == "DELETE":
-        if department.users or department.faculty_profiles:
-            return jsonify(
-                {
-                    "success": False,
-                    "message": "Cannot delete a department with assigned users or profiles.",
-                }
-            ), 409
-        db.session.delete(department)
-        db.session.commit()
-        _audit(admin, "DEPARTMENT_DELETED", "Department", department_id)
-        return jsonify({"success": True, "message": "Department deleted."}), 200
-
-    data = request.get_json(silent=True) or {}
-    if "name" in data:
-        department.name = str(data["name"]).strip()
-    if "code" in data:
-        department.code = str(data["code"]).strip().upper()
-    if "description" in data:
-        department.description = data.get("description")
-    duplicate = Department.query.filter(
-        Department.id != department.id,
-        (func.lower(Department.name) == department.name.lower())
-        | (Department.code == department.code),
-    ).first()
-    if duplicate:
-        return jsonify(
-            {"success": False, "message": "Department name or code already exists."}
-        ), 409
-    db.session.commit()
-    _audit(admin, "DEPARTMENT_UPDATED", "Department", department.id)
-    return jsonify(
+        raise NotFoundError("Department not found.")
+    values = _department_values(json_body())
+    conflict = db.departments.find_one(
         {
-            "success": True,
-            "message": "Department updated.",
-            "department": department.to_dict(),
+            "_id": {"$ne": department["_id"]},
+            "$or": [{"code": values["code"]}, {"name": values["name"]}],
         }
-    ), 200
-
-
-# ----------------------------- ACADEMIC YEARS -----------------------------
-def _apply_active_year(academic_year):
-    if academic_year.is_active:
-        AcademicYear.query.filter(
-            AcademicYear.id != academic_year.id, AcademicYear.is_active.is_(True)
-        ).update({"is_active": False})
-
-
-@admin_bp.route("/academic-years", methods=["GET", "POST"])
-@role_required("admin")
-def manage_academic_years():
-    if request.method == "GET":
-        years = AcademicYear.query.order_by(AcademicYear.start_date.desc()).all()
-        return jsonify(
-            {"success": True, "academic_years": [year.to_dict() for year in years]}
-        ), 200
-
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    valid, missing = validate_required_fields(
-        data, ["year_label", "start_date", "end_date"]
     )
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing fields: {', '.join(missing)}"}
-        ), 400
-
-    start_date, error1 = parse_date(data["start_date"], "start_date")
-    end_date, error2 = parse_date(data["end_date"], "end_date")
-    if error1 or error2:
-        return jsonify({"success": False, "message": error1 or error2}), 400
-    dates_valid, dates_error = validate_date_range(start_date, end_date, "academic year")
-    if not dates_valid:
-        return jsonify({"success": False, "message": dates_error}), 400
-
-    label = str(data["year_label"]).strip()
-    if len(label) > 20 or AcademicYear.query.filter_by(year_label=label).first():
-        return jsonify(
-            {"success": False, "message": "Academic year label already exists or is too long."}
-        ), 409
-
-    academic_year = AcademicYear(
-        year_label=label,
-        start_date=start_date,
-        end_date=end_date,
-        is_active=parse_bool(data.get("is_active"), True),
-    )
-    db.session.add(academic_year)
-    db.session.flush()
-    _apply_active_year(academic_year)
-    db.session.commit()
-    _audit(admin, "ACADEMIC_YEAR_CREATED", "AcademicYear", academic_year.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Academic year created.",
-            "academic_year": academic_year.to_dict(),
-        }
-    ), 201
+    if conflict:
+        raise ConflictError("A department with this code or name already exists.")
+    values["updated_at"] = now_utc()
+    db.departments.update_one({"_id": department["_id"]}, {"$set": values})
+    updated = db.departments.find_one({"_id": department["_id"]})
+    write_audit(actor, "DEPARTMENT_UPDATED", updated.get("name"))
+    return success(department_dict(updated, db=db), "Department updated successfully.")
 
 
-@admin_bp.route("/academic-years/<int:academic_year_id>", methods=["GET", "PUT", "DELETE"])
+# ------------------------------------------------------------ academic years
+@admin_bp.get("/academic-years")
+@jwt_required()
 @role_required("admin")
-def academic_year_detail_ops(academic_year_id):
-    admin = get_current_authenticated_user()
-    academic_year = db.session.get(AcademicYear, academic_year_id)
-    if not academic_year:
-        return jsonify({"success": False, "message": "Academic year not found."}), 404
-
-    if request.method == "GET":
-        return jsonify({"success": True, "academic_year": academic_year.to_dict()}), 200
-
-    if request.method == "DELETE":
-        if academic_year.activities or academic_year.calculation_histories:
-            return jsonify(
-                {
-                    "success": False,
-                    "message": "Cannot delete an academic year with activities or calculations.",
-                }
-            ), 409
-        db.session.delete(academic_year)
-        db.session.commit()
-        _audit(admin, "ACADEMIC_YEAR_DELETED", "AcademicYear", academic_year_id)
-        return jsonify({"success": True, "message": "Academic year deleted."}), 200
-
-    data = request.get_json(silent=True) or {}
-    if "year_label" in data:
-        label = str(data["year_label"]).strip()
-        if not label or len(label) > 20:
-            return jsonify({"success": False, "message": "Invalid year_label."}), 400
-        duplicate = AcademicYear.query.filter(
-            AcademicYear.year_label == label, AcademicYear.id != academic_year.id
-        ).first()
-        if duplicate:
-            return jsonify({"success": False, "message": "Year label already exists."}), 409
-        academic_year.year_label = label
-    if "start_date" in data:
-        parsed, error = parse_date(data["start_date"], "start_date")
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        academic_year.start_date = parsed
-    if "end_date" in data:
-        parsed, error = parse_date(data["end_date"], "end_date")
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        academic_year.end_date = parsed
-    if academic_year.start_date >= academic_year.end_date:
-        return jsonify(
-            {"success": False, "message": "start_date must be before end_date."}
-        ), 400
-    if "is_active" in data:
-        academic_year.is_active = parse_bool(data["is_active"], academic_year.is_active)
-    _apply_active_year(academic_year)
-    db.session.commit()
-    _audit(admin, "ACADEMIC_YEAR_UPDATED", "AcademicYear", academic_year.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Academic year updated.",
-            "academic_year": academic_year.to_dict(),
-        }
-    ), 200
+def list_years():
+    years = list(get_db().academic_years.find({}).sort([("start_date", -1)]))
+    return jsonify([year_dict(item) for item in years])
 
 
-# ----------------------------- SCORING CONFIGURATION -----------------------------
-@admin_bp.route("/categories", methods=["GET", "POST"])
+def _year_values(data):
+    label = clean_str(data.get("year", data.get("yearLabel")), "Academic year", required=True, max_length=9)
+    match = re.match(r"^(\d{4})-(\d{4})$", label)
+    if not match or int(match.group(2)) != int(match.group(1)) + 1:
+        raise ValidationError("Academic year must use the YYYY-YYYY format with consecutive years.")
+    status = clean_str(data.get("status"), "Status", max_length=20) or "Upcoming"
+    status = status.title()
+    if status not in {"Active", "Upcoming", "Archived"}:
+        raise ValidationError("Status must be Active, Upcoming or Archived.")
+    return {
+        "year_label": label,
+        "start_date": date_to_bson(parse_date(data.get("startDate"), "Start date")),
+        "end_date": date_to_bson(parse_date(data.get("endDate"), "End date")),
+        "submission_deadline": date_to_bson(
+            parse_date(data.get("submissionDeadline"), "Submission deadline")
+        ),
+        "status": status,
+        "is_active": status == "Active",
+    }
+
+
+@admin_bp.post("/academic-years")
+@jwt_required()
 @role_required("admin")
-def manage_categories():
-    if request.method == "GET":
-        categories = ActivityCategory.query.order_by(ActivityCategory.category_code.asc()).all()
-        return jsonify(
-            {"success": True, "categories": [category.to_dict() for category in categories]}
-        ), 200
-
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    valid, missing = validate_required_fields(data, ["category_code", "name"])
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing fields: {', '.join(missing)}"}
-        ), 400
-
-    code = str(data["category_code"]).strip().upper()
-    name = str(data["name"]).strip()
-    if ActivityCategory.query.filter_by(category_code=code).first():
-        return jsonify({"success": False, "message": "Category code already exists."}), 409
-
-    max_limit = None
-    if data.get("max_score_limit") is not None:
-        max_limit, error = validate_number(data["max_score_limit"], "max_score_limit", min_val=0)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-
-    min_required = None
-    if data.get("min_score_required") is not None:
-        min_required, error = validate_number(data["min_score_required"], "min_score_required", min_val=0)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-
-    category = ActivityCategory(
-        category_code=code,
-        name=name,
-        description=data.get("description"),
-        max_score_limit=max_limit,
-        min_score_required=min_required,
-    )
-    db.session.add(category)
-    db.session.commit()
-    _audit(admin, "CATEGORY_CREATED", "ActivityCategory", category.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Activity category created.",
-            "category": category.to_dict(),
-        }
-    ), 201
-
-
-@admin_bp.route("/categories/<int:category_id>", methods=["GET", "PUT", "DELETE"])
-@role_required("admin")
-def category_detail_ops(category_id):
-    admin = get_current_authenticated_user()
-    category = db.session.get(ActivityCategory, category_id)
-    if not category:
-        return jsonify({"success": False, "message": "Category not found."}), 404
-
-    if request.method == "GET":
-        return jsonify({"success": True, "category": category.to_dict()}), 200
-
-    if request.method == "DELETE":
-        if category.activities or category.scoring_rules:
-            return jsonify(
-                {
-                    "success": False,
-                    "message": "Cannot delete category that has existing activities or scoring rules.",
-                }
-            ), 409
-        db.session.delete(category)
-        db.session.commit()
-        _audit(admin, "CATEGORY_DELETED", "ActivityCategory", category_id)
-        return jsonify({"success": True, "message": "Category deleted successfully."}), 200
-
-    data = request.get_json(silent=True) or {}
-    if "name" in data:
-        name = str(data["name"]).strip()
-        if not name:
-            return jsonify({"success": False, "message": "Category name cannot be empty."}), 400
-        category.name = name
-
-    if "max_score_limit" in data:
-        if data["max_score_limit"] is None:
-            category.max_score_limit = None
-        else:
-            value, error = validate_number(
-                data["max_score_limit"], "max_score_limit", min_val=0
-            )
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            category.max_score_limit = value
-    if "min_score_required" in data:
-        if data["min_score_required"] is None:
-            category.min_score_required = None
-        else:
-            value, error = validate_number(
-                data["min_score_required"], "min_score_required", min_val=0
-            )
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            category.min_score_required = value
-    if "description" in data:
-        category.description = data.get("description")
-
-    db.session.commit()
-    _audit(admin, "CATEGORY_LIMITS_UPDATED", "ActivityCategory", category.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Category configuration updated. Recalculate affected academic years "
-            "to apply the new limits.",
-            "recalculation_required": True,
-            "category": category.to_dict(),
-        }
-    ), 200
-
-
-def _validate_author_weights(value):
-    if value is None:
-        return None, None
-    if not isinstance(value, dict):
-        return None, "author_role_weights must be a JSON object."
-    validated = {}
-    for role, weight in value.items():
-        role_name = str(role).strip()
-        if not role_name or len(role_name) > 50:
-            return None, "Each author role name must be 1-50 characters."
-        numeric_weight, error = validate_number(
-            weight, f"weight for {role_name}", min_val=0, max_val=10
+def create_year():
+    actor = current_user()
+    db = get_db()
+    values = _year_values(json_body())
+    if db.academic_years.find_one({"year_label": values["year_label"]}):
+        raise ConflictError("This academic year already exists.")
+    now = now_utc()
+    if values["is_active"]:
+        db.academic_years.update_many(
+            {"is_active": True}, {"$set": {"is_active": False, "status": "Archived", "updated_at": now}}
         )
-        if error:
-            return None, error
-        validated[role_name.lower()] = numeric_weight
-    return validated, None
+    values["created_at"] = now
+    values["updated_at"] = now
+    values["_id"] = db.academic_years.insert_one(values).inserted_id
+    write_audit(actor, "ACADEMIC_YEAR_CREATED", values["year_label"])
+    return success(year_dict(values), "Academic year created successfully.", 201)
 
 
-@admin_bp.route("/rules", methods=["GET", "POST"])
+@admin_bp.patch("/academic-years/<year_id>/set-active")
+@jwt_required()
 @role_required("admin")
-def manage_scoring_rules():
-    if request.method == "GET":
-        query = APIScoringRule.query
-        category_id = request.args.get("category_id")
-        if category_id:
-            parsed, error = parse_int(category_id, "category_id", minimum=1)
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            query = query.filter_by(category_id=parsed)
-        active = request.args.get("is_active")
-        if active is not None:
-            query = query.filter_by(is_active=parse_bool(active, True))
-        rules = query.order_by(
-            APIScoringRule.activity_type.asc(), APIScoringRule.rule_version.desc()
-        ).all()
-        return jsonify(
-            {"success": True, "count": len(rules), "rules": [rule.to_dict() for rule in rules]}
-        ), 200
-
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    required = ["category_id", "activity_type", "rule_code", "description", "base_score"]
-    valid, missing = validate_required_fields(data, required)
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing fields: {', '.join(missing)}"}
-        ), 400
-
-    category_id, error = parse_int(data["category_id"], "category_id", minimum=1)
-    if error or not db.session.get(ActivityCategory, category_id):
-        return jsonify({"success": False, "message": error or "Invalid category_id."}), 400
-
-    base_score, error = validate_number(data["base_score"], "base_score", min_val=0)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    max_score = None
-    if data.get("max_score_per_activity") is not None:
-        max_score, error = validate_number(
-            data["max_score_per_activity"], "max_score_per_activity", min_val=0
-        )
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-
-    scoring_unit = str(data.get("scoring_unit", "fixed")).strip().lower()
-    if scoring_unit not in {
-        "fixed",
-        "per_unit",
-        "per_hour",
-        "per_paper",
-        "per_book",
-        "per_chapter",
-        "per_patent",
-        "per_project",
-    }:
-        return jsonify({"success": False, "message": "Invalid scoring_unit."}), 400
-
-    weights, error = _validate_author_weights(data.get("author_role_weights"))
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    rule_code = str(data["rule_code"]).strip().upper()
-    rule_version = str(data.get("rule_version", "INSTITUTION-V1")).strip()
-    if not rule_version:
-        return jsonify({"success": False, "message": "rule_version cannot be empty."}), 400
-    if APIScoringRule.query.filter_by(rule_code=rule_code).first():
-        return jsonify({"success": False, "message": "Rule code already exists."}), 409
-    duplicate = APIScoringRule.query.filter_by(
-        category_id=category_id,
-        activity_type=str(data["activity_type"]).strip().upper(),
-        rule_version=rule_version,
-    ).first()
-    if duplicate:
-        return jsonify(
-            {"success": False, "message": "A rule for this category, activity type and version already exists."}
-        ), 409
-
-    rule = APIScoringRule(
-        category_id=category_id,
-        activity_type=str(data["activity_type"]).strip().upper(),
-        rule_code=rule_code,
-        description=str(data["description"]).strip(),
-        base_score=base_score,
-        max_score_per_activity=max_score,
-        scoring_unit=scoring_unit,
-        author_role_weights=weights,
-        rule_version=rule_version,
-        is_active=parse_bool(data.get("is_active"), True),
+def set_active_year(year_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        year = db.academic_years.find_one({"_id": ObjectId(str(year_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid academic year id.") from exc
+    if not year:
+        raise NotFoundError("Academic year not found.")
+    now = now_utc()
+    db.academic_years.update_many(
+        {"_id": {"$ne": year["_id"]}},
+        {"$set": {"is_active": False, "status": "Archived", "updated_at": now}},
     )
-    db.session.add(rule)
-    db.session.commit()
-    _audit(admin, "SCORING_RULE_CREATED", "APIScoringRule", rule.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Scoring rule created.",
-            "recalculation_required": True,
-            "rule": rule.to_dict(),
-        }
-    ), 201
+    db.academic_years.update_one(
+        {"_id": year["_id"]},
+        {"$set": {"is_active": True, "status": "Active", "updated_at": now}},
+    )
+    write_audit(actor, "ACADEMIC_YEAR_SET_ACTIVE", year.get("year_label"))
+    return success(message=f"Academic year {year.get('year_label')} set to active.")
 
 
-@admin_bp.route("/rules/<int:rule_id>", methods=["GET", "PUT", "DELETE"])
+# -------------------------------------------------------------- scoring rules
+@admin_bp.get("/scoring-rules")
+@jwt_required()
 @role_required("admin")
-def rule_detail_ops(rule_id):
-    admin = get_current_authenticated_user()
-    rule = db.session.get(APIScoringRule, rule_id)
+def list_rules():
+    db = get_db()
+    if not db.frameworks.find_one({"framework_id": FRAMEWORK_ID}):
+        seed_ugc_rules(db)
+    rules = list(
+        db.scoring_rules.find({"framework_id": FRAMEWORK_ID}).sort(
+            [("group", 1), ("rule_code", 1)]
+        )
+    )
+    return jsonify([rule_dict(rule) for rule in rules])
+
+
+@admin_bp.put("/scoring-rules/<rule_id>")
+@jwt_required()
+@role_required("admin")
+def update_rule(rule_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        rule = db.scoring_rules.find_one({"_id": ObjectId(str(rule_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid rule id.") from exc
     if not rule:
-        return jsonify({"success": False, "message": "Scoring rule not found."}), 404
-
-    if request.method == "GET":
-        return jsonify({"success": True, "rule": rule.to_dict()}), 200
-
-    if request.method == "DELETE":
-        db.session.delete(rule)
-        db.session.commit()
-        _audit(admin, "SCORING_RULE_DELETED", "APIScoringRule", rule_id)
-        return jsonify({"success": True, "message": "Scoring rule deleted."}), 200
-
-    data = request.get_json(silent=True) or {}
-    if "base_score" in data:
-        value, error = validate_number(data["base_score"], "base_score", min_val=0)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        rule.base_score = value
-    if "max_score_per_activity" in data:
-        if data["max_score_per_activity"] is None:
-            rule.max_score_per_activity = None
-        else:
-            value, error = validate_number(
-                data["max_score_per_activity"], "max_score_per_activity", min_val=0
-            )
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            rule.max_score_per_activity = value
-    if "description" in data:
-        rule.description = str(data["description"]).strip()
-    if "scoring_unit" in data:
-        scoring_unit = str(data["scoring_unit"]).strip().lower()
-        if scoring_unit not in {
-            "fixed",
-            "per_unit",
-            "per_hour",
-            "per_paper",
-            "per_book",
-            "per_chapter",
-            "per_patent",
-            "per_project",
-        }:
-            return jsonify({"success": False, "message": "Invalid scoring_unit."}), 400
-        rule.scoring_unit = scoring_unit
-    if "author_role_weights" in data:
-        weights, error = _validate_author_weights(data["author_role_weights"])
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        rule.author_role_weights = weights
-    if "rule_version" in data:
-        rule.rule_version = str(data["rule_version"]).strip()
-    if "is_active" in data:
-        rule.is_active = parse_bool(data["is_active"], rule.is_active)
-
-    duplicate = APIScoringRule.query.filter(
-        APIScoringRule.id != rule.id,
-        APIScoringRule.category_id == rule.category_id,
-        APIScoringRule.activity_type == rule.activity_type,
-        APIScoringRule.rule_version == rule.rule_version,
-    ).first()
-    if duplicate:
-        return jsonify(
-            {"success": False, "message": "Duplicate category/activity type/version combination."}
-        ), 409
-
-    db.session.commit()
-    _audit(admin, "SCORING_RULE_UPDATED", "APIScoringRule", rule.id)
-    return jsonify(
-        {
-            "success": True,
-            "message": "Scoring rule updated. Recalculate affected academic years to use "
-            "the new values.",
-            "recalculation_required": True,
-            "rule": rule.to_dict(),
-        }
-    ), 200
+        raise NotFoundError("Scoring rule not found.")
+    data = json_body()
+    updates = {"updated_at": now_utc()}
+    if data.get("maxScore") is not None:
+        try:
+            value = float(data["maxScore"])
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Maximum score must be numeric.") from exc
+        if value < 0:
+            raise ValidationError("Maximum score cannot be negative.")
+        updates["max_score_per_activity"] = value
+    if data.get("scorePerUnit") is not None:
+        updates["score_per_unit"] = clean_str(
+            data.get("scorePerUnit"), "Score basis", max_length=300
+        )
+    if data.get("ruleVersion") is not None:
+        updates["rule_version"] = clean_str(
+            data.get("ruleVersion"), "Rule version", required=True, max_length=80
+        )
+    db.scoring_rules.update_one({"_id": rule["_id"]}, {"$set": updates})
+    updated = db.scoring_rules.find_one({"_id": rule["_id"]})
+    write_audit(actor, "SCORING_RULE_UPDATED", updated.get("rule_code"))
+    return success(rule_dict(updated), "Scoring rule updated successfully.")
 
 
-# ----------------------------- SETTINGS / MONITORING -----------------------------
-@admin_bp.route("/settings", methods=["GET", "PUT"])
+# -------------------------------------------------------- activity categories
+@admin_bp.get("/activity-categories")
+@jwt_required()
 @role_required("admin")
-def manage_settings():
-    if request.method == "GET":
-        settings = SystemSetting.query.order_by(SystemSetting.key.asc()).all()
-        return jsonify(
-            {"success": True, "settings": [setting.to_dict() for setting in settings]}
-        ), 200
-
-    admin = get_current_authenticated_user()
-    data = request.get_json(silent=True) or {}
-    updates = data.get("settings")
-    if not isinstance(updates, dict) or not updates:
-        return jsonify(
-            {"success": False, "message": "Provide a non-empty 'settings' object."}
-        ), 400
-
-    saved = []
-    for key, value in updates.items():
-        key = str(key).strip()
-        if not key or len(key) > 100:
-            return jsonify({"success": False, "message": "Invalid setting key."}), 400
-        setting = db.session.get(SystemSetting, key)
-        if not setting:
-            setting = SystemSetting(key=key)
-            db.session.add(setting)
-        setting.value = str(value) if value is not None else None
-        setting.updated_by_user_id = admin.id
-        saved.append(setting)
-    db.session.commit()
-    _audit(admin, "SETTINGS_UPDATED", "SystemSetting", None, f"Keys: {', '.join(updates)}")
-    return jsonify(
-        {
-            "success": True,
-            "message": "Settings updated.",
-            "settings": [setting.to_dict() for setting in saved],
-        }
-    ), 200
+def list_categories():
+    categories = list(get_db().activity_categories.find({}).sort([("category_code", 1)]))
+    return jsonify([category_dict(item) for item in categories])
 
 
+def _category_values(data, existing=None):
+    name = clean_str(data.get("name"), "Category name", required=True, max_length=200)
+    key = clean_str(data.get("key"), "Category key", max_length=30)
+    if existing:
+        key = existing.get("category_key") or existing.get("category_code", "").lower()
+    elif not key:
+        raise ValidationError("A category key is required.")
+    activity_types = data.get("activityTypes")
+    if not isinstance(activity_types, list) or not activity_types:
+        raise ValidationError("At least one activity type is required.")
+    activity_types = [clean_str(item, "Activity type", max_length=150) for item in activity_types if str(item).strip()]
+    status = clean_str(data.get("status"), "Status", max_length=20) or "Active"
+    if status not in {"Active", "Inactive"}:
+        raise ValidationError("Category status must be Active or Inactive.")
+    return {
+        "category_key": key.lower(),
+        "category_code": key.upper().replace("CAT", "CATEGORY_") if key.lower().startswith("cat") else key.upper(),
+        "name": name,
+        "short_name": clean_str(data.get("shortName"), "Short name", max_length=100) or name,
+        "status": status,
+        "activity_types": activity_types,
+    }
+
+
+@admin_bp.post("/activity-categories")
+@jwt_required()
+@role_required("admin")
+def create_category():
+    actor = current_user()
+    db = get_db()
+    data = json_body()
+    key = clean_str(data.get("key"), "Category key", required=True, max_length=30).lower()
+    if db.activity_categories.find_one(
+        {"$or": [{"category_key": key}, {"category_code": key.upper().replace("CAT", "CATEGORY_")}]}
+    ):
+        raise ConflictError("A category with this key already exists.")
+    values = _category_values({**data, "key": key})
+    values["created_at"] = now_utc()
+    values["updated_at"] = now_utc()
+    values["_id"] = db.activity_categories.insert_one(values).inserted_id
+    write_audit(actor, "ACTIVITY_CATEGORY_CREATED", values["name"])
+    return success(category_dict(values), "Activity category created successfully.", 201)
+
+
+@admin_bp.put("/activity-categories/<category_id>")
+@jwt_required()
+@role_required("admin")
+def update_category(category_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        category = db.activity_categories.find_one({"_id": ObjectId(str(category_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid category id.") from exc
+    if not category:
+        raise NotFoundError("Activity category not found.")
+    data = json_body()
+    submitted_key = clean_str(data.get("key"), "Category key", max_length=30).lower()
+    existing_key = category.get("category_key") or category.get("category_code", "").lower()
+    if submitted_key and submitted_key != existing_key.lower():
+        raise ValidationError("The category key cannot be changed after creation.")
+    values = _category_values(data, existing=category)
+    values["updated_at"] = now_utc()
+    db.activity_categories.update_one({"_id": category["_id"]}, {"$set": values})
+    updated = db.activity_categories.find_one({"_id": category["_id"]})
+    write_audit(actor, "ACTIVITY_CATEGORY_UPDATED", updated.get("name"))
+    return success(category_dict(updated), "Activity category updated successfully.")
+
+
+# ---------------------------------------------------------------- audit logs
 @admin_bp.get("/audit-logs")
+@jwt_required()
 @role_required("admin")
-def view_audit_logs():
-    limit, error = parse_int(request.args.get("limit", 100), "limit", minimum=1)
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-    limit = min(limit, 500)
-    query = AuditLog.query
-    action = request.args.get("action")
-    if action:
-        query = query.filter_by(action=action)
-    user_id = request.args.get("user_id")
-    if user_id:
-        parsed, error = parse_int(user_id, "user_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        query = query.filter_by(user_id=parsed)
-    logs = query.order_by(AuditLog.created_at.desc()).limit(limit).all()
-    return jsonify(
-        {"success": True, "count": len(logs), "audit_logs": [log.to_dict() for log in logs]}
-    ), 200
+def audit_logs():
+    logs = list(get_db().audit_logs.find({}).sort([("timestamp", -1)]).limit(500))
+    return jsonify([audit_dict(item) for item in logs])
 
 
-@admin_bp.get("/system-summary")
+# ------------------------------------------------------------------ settings
+def _settings_payload(db=None):
+    db = db if db is not None else get_db()
+    settings = get_settings(db)
+    framework = db.frameworks.find_one({"framework_id": FRAMEWORK_ID}) or {}
+    return {
+        "institutionName": settings.get("institution_name"),
+        "supportEmail": settings.get("support_email"),
+        "allowSelfRegistration": bool(settings.get("allow_self_registration", True)),
+        "requireHodRemarksOnRejection": bool(
+            settings.get("require_hod_remarks_on_rejection", True)
+        ),
+        "maxUploadSizeMb": int(settings.get("max_upload_size_mb", 10) or 10),
+        "allowedFileTypes": list(
+            settings.get("allowed_file_types", ["pdf", "jpg", "jpeg", "png"])
+        ),
+        "scoringRuleVersion": settings.get("scoring_rule_version")
+        or framework.get("rule_version")
+        or RULE_VERSION,
+        "activeFrameworkId": settings.get("active_framework_id", FRAMEWORK_ID),
+        "frameworkName": framework.get("name"),
+    }
+
+
+@admin_bp.get("/settings")
+@jwt_required()
 @role_required("admin")
-def get_system_summary():
-    return jsonify(
-        {
-            "success": True,
-            "metrics": {
-                "total_users": User.query.count(),
-                "active_users": User.query.filter_by(is_active=True).count(),
-                "total_faculty_profiles": FacultyProfile.query.count(),
-                "total_departments": Department.query.count(),
-                "total_activities": AcademicActivity.query.count(),
-                "approved_activities": AcademicActivity.query.filter_by(
-                    status="APPROVED"
-                ).count(),
-                "pending_verifications": AcademicActivity.query.filter_by(
-                    status="SUBMITTED"
-                ).count(),
-                "rejected_activities": AcademicActivity.query.filter_by(
-                    status="REJECTED"
-                ).count(),
-                "total_calculations": APICalculationHistory.query.count(),
-            },
-        }
-    ), 200
+def get_admin_settings():
+    return jsonify(_settings_payload())
 
 
-@admin_bp.get("/faculty-profiles")
+@admin_bp.put("/settings")
+@jwt_required()
 @role_required("admin")
-def list_all_faculty_profiles():
-    profiles = FacultyProfile.query.order_by(FacultyProfile.employee_id.asc()).all()
-    return jsonify(
-        {
-            "success": True,
-            "count": len(profiles),
-            "profiles": [profile.to_dict(include_relations=True) for profile in profiles],
-        }
-    ), 200
-
-
-@admin_bp.get("/reports/department-performance")
-@role_required("admin")
-def get_all_departments_performance():
-    academic_year_id = request.args.get("academic_year_id")
-    academic_year = None
-    if academic_year_id:
-        parsed, error = parse_int(academic_year_id, "academic_year_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        academic_year = db.session.get(AcademicYear, parsed)
-        if not academic_year:
-            return jsonify({"success": False, "message": "Academic year not found."}), 404
-    else:
-        academic_year = AcademicYear.query.filter_by(is_active=True).first()
-
-    departments = Department.query.order_by(Department.name.asc()).all()
-    dept_reports = []
-    for dept in departments:
-        faculty_users = User.query.filter_by(department_id=dept.id, role="faculty").all()
-        total_faculty = len(faculty_users)
-
-        total_activities = 0
-        approved_activities = 0
-        pending_activities = 0
-        rejected_activities = 0
-        scores = []
-
-        for fac in faculty_users:
-            q = AcademicActivity.query.filter_by(faculty_id=fac.id)
-            if academic_year:
-                q = q.filter_by(academic_year_id=academic_year.id)
-            activities = q.all()
-            total_activities += len(activities)
-            approved_activities += sum(1 for a in activities if a.status == "APPROVED")
-            pending_activities += sum(1 for a in activities if a.status == "SUBMITTED")
-            rejected_activities += sum(1 for a in activities if a.status == "REJECTED")
-
-            if academic_year:
-                latest = (
-                    APICalculationHistory.query.filter_by(
-                        faculty_id=fac.id,
-                        academic_year_id=academic_year.id,
-                        status="OFFICIAL",
-                    )
-                    .order_by(APICalculationHistory.calculation_date.desc())
-                    .first()
-                )
-                if latest:
-                    scores.append(latest.total_final_score)
-
-        avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
-
-        dept_reports.append(
+def update_admin_settings():
+    actor = current_user()
+    db = get_db()
+    data = json_body()
+    updates = {}
+    if data.get("institutionName") is not None:
+        updates["institution_name"] = clean_str(
+            data.get("institutionName"), "Institution name", required=True, max_length=200
+        )
+    if data.get("supportEmail") is not None:
+        updates["support_email"] = validate_email(data.get("supportEmail"))
+    if data.get("allowSelfRegistration") is not None:
+        updates["allow_self_registration"] = bool(data.get("allowSelfRegistration"))
+    if data.get("requireHodRemarksOnRejection") is not None:
+        updates["require_hod_remarks_on_rejection"] = bool(
+            data.get("requireHodRemarksOnRejection")
+        )
+    if data.get("maxUploadSizeMb") is not None:
+        try:
+            size = int(data.get("maxUploadSizeMb"))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Maximum upload size must be a whole number of MB.") from exc
+        if size <= 0 or size > 200:
+            raise ValidationError("Maximum upload size must be between 1 and 200 MB.")
+        updates["max_upload_size_mb"] = size
+    if data.get("allowedFileTypes") is not None:
+        values = data.get("allowedFileTypes")
+        if not isinstance(values, list) or not values:
+            raise ValidationError("At least one allowed file type is required.")
+        updates["allowed_file_types"] = sorted(
             {
-                "department_id": dept.id,
-                "department_name": dept.name,
-                "department_code": dept.code,
-                "total_faculty": total_faculty,
-                "total_activities": total_activities,
-                "approved_activities": approved_activities,
-                "pending_activities": pending_activities,
-                "rejected_activities": rejected_activities,
-                "faculty_scored_count": len(scores),
-                "average_api_score": avg_score,
+                clean_str(item, "File type", max_length=10).lower().lstrip(".")
+                for item in values
+                if str(item).strip()
             }
         )
-
-    return jsonify(
-        {
-            "success": True,
-            "academic_year": academic_year.to_dict() if academic_year else None,
-            "departments": dept_reports,
-        }
-    ), 200
+    updates["updated_at"] = now_utc()
+    db.system_settings.update_one(
+        {"_id": "global"}, {"$set": updates, "$setOnInsert": {"created_at": now_utc()}}, upsert=True
+    )
+    write_audit(actor, "SETTINGS_UPDATED", "System settings", updates)
+    return success(_settings_payload(db), "Settings saved successfully.")
 
 
-@admin_bp.get("/reports/faculty-scores")
+# ------------------------------------------------------------------- reports
+def _institution_bundle(report_type, year_label):
+    if report_type not in INSTITUTION_REPORT_TYPES:
+        raise ValidationError(
+            "Report type must be one of: " + ", ".join(sorted(INSTITUTION_REPORT_TYPES)) + "."
+        )
+    return build_institution_report(report_type, year_label)
+
+
+@admin_bp.get("/reports/preview")
+@jwt_required()
 @role_required("admin")
-def get_faculty_scores_report():
-    academic_year_id = request.args.get("academic_year_id")
-    if not academic_year_id:
-        ay = AcademicYear.query.filter_by(is_active=True).first()
-        if not ay:
-            return jsonify({"success": False, "message": "No active academic year found."}), 404
-        academic_year = ay
-    else:
-        parsed, error = parse_int(academic_year_id, "academic_year_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        academic_year = db.session.get(AcademicYear, parsed)
-        if not academic_year:
-            return jsonify({"success": False, "message": "Academic year not found."}), 404
+def institution_report_preview():
+    bundle = _institution_bundle(
+        request.args.get("type", "institution-summary"), request.args.get("academicYear")
+    )
+    return jsonify(bundle["preview"])
 
-    query = User.query.filter_by(role="faculty")
-    dept_id = request.args.get("department_id")
-    if dept_id:
-        parsed, error = parse_int(dept_id, "department_id", minimum=1)
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        query = query.filter_by(department_id=parsed)
 
-    faculty_list = query.all()
-    records = []
-    for fac in faculty_list:
-        latest = (
-            APICalculationHistory.query.filter_by(
-                faculty_id=fac.id,
-                academic_year_id=academic_year.id,
-                status="OFFICIAL",
-            )
-            .order_by(APICalculationHistory.calculation_date.desc())
-            .first()
-        )
-        profile = fac.faculty_profile
-        records.append(
-            {
-                "faculty_id": fac.id,
-                "employee_id": profile.employee_id if profile else "N/A",
-                "name": fac.display_name,
-                "department_id": fac.department_id,
-                "department_name": fac.department.name if fac.department else None,
-                "designation": profile.designation if profile else "N/A",
-                "has_official_score": bool(latest),
-                "category_1_score": latest.cat1_final_score if latest else 0.0,
-                "category_2_score": latest.cat2_final_score if latest else 0.0,
-                "category_3_score": latest.cat3_final_score if latest else 0.0,
-                "total_api_score": latest.total_final_score if latest else 0.0,
-                "calculation_date": latest.calculation_date.isoformat() if latest else None,
-            }
-        )
-
-    records.sort(key=lambda r: r["total_api_score"], reverse=True)
-    for rank, rec in enumerate(records, start=1):
-        rec["rank"] = rank
-
-    return jsonify(
-        {
-            "success": True,
-            "academic_year": academic_year.to_dict(),
-            "count": len(records),
-            "faculty_scores": records,
-        }
-    ), 200
+@admin_bp.get("/reports/download")
+@jwt_required()
+@role_required("admin")
+def institution_report_download():
+    bundle = _institution_bundle(
+        request.args.get("type", "institution-summary"), request.args.get("academicYear")
+    )
+    buffer = render_pdf(bundle)
+    return send_file(
+        buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=f"{bundle['preview'].get('reportType', 'institution')}_{bundle['preview'].get('academicYear', 'year')}.pdf",
+    )

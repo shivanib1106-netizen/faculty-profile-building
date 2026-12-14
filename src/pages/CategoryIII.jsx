@@ -31,6 +31,18 @@ export const CategoryIII = () => {
     impactFactor: '',
     grantAmount: '',
     authorshipRole: 'First Author',
+    authorCount: '',
+    publicationType: 'Journal Article',
+    patentScope: 'National',
+    projectAmount: '',
+    projectStatus: 'Ongoing',
+    projectRole: 'Principal Investigator',
+    guidanceDegree: 'Ph.D.',
+    guidanceStatus: 'Awarded',
+    supervisionRole: 'Supervisor',
+    conferenceLevel: 'National',
+    conferenceRole: 'Paper Presentation',
+    awardLevel: 'National',
     activityDate: new Date().toISOString().split('T')[0],
     details: '',
     documentName: '',
@@ -67,6 +79,70 @@ export const CategoryIII = () => {
     'Co-Principal Investigator (Co-PI)',
     'Sole Author',
   ];
+
+  const journalPublicationOptions = [
+    'Journal Article',
+    'Review Article',
+    'Survey Article',
+  ];
+
+  const bookPublicationOptions = [
+    'Book - International Publisher',
+    'Book - National Publisher',
+    'Chapter in Edited Book',
+    'Editor - International Publisher',
+    'Editor - National Publisher',
+    'Translation - Book',
+    'Translation - Chapter',
+  ];
+
+  const patentScopeOptions = ['International', 'National'];
+
+  const projectStatusOptions = ['Ongoing', 'Completed'];
+
+  const projectRoleOptions = [
+    'Principal Investigator',
+    'Co-Principal Investigator',
+    'Joint Principal Investigator',
+  ];
+
+  const guidanceDegreeOptions = ['Ph.D.', 'M.Phil.', 'P.G. Dissertation'];
+
+  const guidanceStatusOptions = ['Awarded', 'Submitted'];
+
+  const supervisionRoleOptions = ['Supervisor', 'Co-Supervisor', 'Joint Supervisor'];
+
+  const conferenceLevelOptions = [
+    'International (Abroad)',
+    'International (Within Country)',
+    'National',
+    'State / University',
+  ];
+
+  const conferenceRoleOptions = [
+    'Paper Presentation',
+    'Invited Lecture',
+    'Resource Person',
+    'Session Chair',
+  ];
+
+  const awardLevelOptions = ['International', 'National'];
+
+  const isPublication =
+    formData.activityType === 'Research Publications' ||
+    formData.activityType === 'Books and Book Chapters';
+  const isBook = formData.activityType === 'Books and Book Chapters';
+  const isPatent = formData.activityType === 'Patents';
+  const isProject = formData.activityType === 'Research Projects';
+  const isGuidance = formData.activityType === 'Research Guidance';
+  const isConference = formData.activityType === 'Conference Presentations';
+  const isAward = formData.activityType === 'Research Awards & Fellowships';
+  const showClassification =
+    isPublication || isPatent || isProject || isGuidance || isConference || isAward;
+
+  const publicationOptions = isBook
+    ? bookPublicationOptions
+    : journalPublicationOptions;
 
   const loadActivities = async () => {
     setLoading(true);
@@ -108,6 +184,22 @@ export const CategoryIII = () => {
       impactFactor: item.impactFactor || '',
       grantAmount: item.grantAmount || '',
       authorshipRole: item.authorshipRole || 'First Author',
+      authorCount: item.authorCount || '',
+      publicationType:
+        item.publicationType ||
+        (item.activityType === 'Books and Book Chapters'
+          ? 'Book - International Publisher'
+          : 'Journal Article'),
+      patentScope: item.patentScope || 'National',
+      projectAmount: item.projectAmount || item.grantAmount || '',
+      projectStatus: item.projectStatus || 'Ongoing',
+      projectRole: item.projectRole || 'Principal Investigator',
+      guidanceDegree: item.guidanceDegree || 'Ph.D.',
+      guidanceStatus: item.guidanceStatus || 'Awarded',
+      supervisionRole: item.supervisionRole || 'Supervisor',
+      conferenceLevel: item.conferenceLevel || 'National',
+      conferenceRole: item.conferenceRole || 'Paper Presentation',
+      awardLevel: item.awardLevel || 'National',
       activityDate: item.activityDate || '',
       details: item.details || '',
       documentName: item.documentName || '',
@@ -335,7 +427,17 @@ export const CategoryIII = () => {
                 id="activityType"
                 className="form-control"
                 value={formData.activityType}
-                onChange={(e) => setFormData({ ...formData, activityType: e.target.value })}
+                onChange={(e) => {
+                  const activityType = e.target.value;
+                  setFormData({
+                    ...formData,
+                    activityType,
+                    publicationType:
+                      activityType === 'Books and Book Chapters'
+                        ? 'Book - International Publisher'
+                        : 'Journal Article',
+                  });
+                }}
                 disabled={isSubmitting}
               >
                 {activityTypes.map((t) => (
@@ -459,19 +561,302 @@ export const CategoryIII = () => {
 
             <div className="form-group">
               <label className="form-label" htmlFor="impactFactor">
-                Impact Factor / Grant Amount (INR)
+                {isProject
+                  ? 'Sanctioned Grant Amount (INR)'
+                  : 'Impact Factor / Grant Amount (INR)'}
               </label>
               <input
                 id="impactFactor"
                 type="text"
                 className="form-control"
-                placeholder="e.g. 4.8 IF or ₹ 18.5 Lakhs"
-                value={formData.impactFactor}
-                onChange={(e) => setFormData({ ...formData, impactFactor: e.target.value })}
+                placeholder={
+                  isProject
+                    ? 'e.g. ₹ 18.5 Lakhs or 2400000'
+                    : 'e.g. 4.8 IF or ₹ 18.5 Lakhs'
+                }
+                value={isProject ? formData.projectAmount : formData.impactFactor}
+                onChange={(e) =>
+                  setFormData(
+                    isProject
+                      ? { ...formData, projectAmount: e.target.value }
+                      : { ...formData, impactFactor: e.target.value }
+                  )
+                }
                 disabled={isSubmitting}
               />
             </div>
           </div>
+
+          {showClassification && (
+            <div className="form-metadata-section">
+              <h4 className="form-section-title">UGC 2018 Table 2 classification</h4>
+              <p className="form-section-desc">
+                These optional details select the verified UGC Academic/Research
+                Score row. Leave them blank to use the documented defaults; the
+                score preview will flag any assumption that still needs checking.
+              </p>
+
+              {isPublication && (
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="publicationType">
+                      {isBook ? 'Book / Chapter Type' : 'Publication Type'}
+                    </label>
+                    <select
+                      id="publicationType"
+                      className="form-control"
+                      value={formData.publicationType}
+                      onChange={(e) =>
+                        setFormData({ ...formData, publicationType: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {publicationOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="authorCount">
+                      Number of Authors
+                    </label>
+                    <input
+                      id="authorCount"
+                      type="number"
+                      min="1"
+                      step="1"
+                      className="form-control"
+                      placeholder="e.g. 3"
+                      value={formData.authorCount}
+                      onChange={(e) =>
+                        setFormData({ ...formData, authorCount: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    />
+                    <span className="form-hint">
+                      Used for the official author-share rule: sole 100%, two
+                      authors 70% each, first/corresponding 70%, other joint
+                      authors 30% when more than two.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {isPatent && (
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="patentScope">
+                      Patent Scope
+                    </label>
+                    <select
+                      id="patentScope"
+                      className="form-control"
+                      value={formData.patentScope}
+                      onChange={(e) =>
+                        setFormData({ ...formData, patentScope: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {patentScopeOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {isProject && (
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="projectStatus">
+                      Project Status
+                    </label>
+                    <select
+                      id="projectStatus"
+                      className="form-control"
+                      value={formData.projectStatus}
+                      onChange={(e) =>
+                        setFormData({ ...formData, projectStatus: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {projectStatusOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="projectRole">
+                      Project Role
+                    </label>
+                    <select
+                      id="projectRole"
+                      className="form-control"
+                      value={formData.projectRole}
+                      onChange={(e) =>
+                        setFormData({ ...formData, projectRole: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {projectRoleOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {isGuidance && (
+                <>
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="guidanceDegree">
+                        Degree Supervised
+                      </label>
+                      <select
+                        id="guidanceDegree"
+                        className="form-control"
+                        value={formData.guidanceDegree}
+                        onChange={(e) =>
+                          setFormData({ ...formData, guidanceDegree: e.target.value })
+                        }
+                        disabled={isSubmitting}
+                      >
+                        {guidanceDegreeOptions.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="guidanceStatus">
+                        Thesis Status
+                      </label>
+                      <select
+                        id="guidanceStatus"
+                        className="form-control"
+                        value={formData.guidanceStatus}
+                        onChange={(e) =>
+                          setFormData({ ...formData, guidanceStatus: e.target.value })
+                        }
+                        disabled={isSubmitting}
+                      >
+                        {guidanceStatusOptions.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="supervisionRole">
+                      Supervision Role
+                    </label>
+                    <select
+                      id="supervisionRole"
+                      className="form-control"
+                      value={formData.supervisionRole}
+                      onChange={(e) =>
+                        setFormData({ ...formData, supervisionRole: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {supervisionRoleOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {isConference && (
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="conferenceLevel">
+                      Conference Level
+                    </label>
+                    <select
+                      id="conferenceLevel"
+                      className="form-control"
+                      value={formData.conferenceLevel}
+                      onChange={(e) =>
+                        setFormData({ ...formData, conferenceLevel: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {conferenceLevelOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="conferenceRole">
+                      Presentation Role
+                    </label>
+                    <select
+                      id="conferenceRole"
+                      className="form-control"
+                      value={formData.conferenceRole}
+                      onChange={(e) =>
+                        setFormData({ ...formData, conferenceRole: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {conferenceRoleOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {isAward && (
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="awardLevel">
+                      Award / Fellowship Level
+                    </label>
+                    <select
+                      id="awardLevel"
+                      className="form-control"
+                      value={formData.awardLevel}
+                      onChange={(e) =>
+                        setFormData({ ...formData, awardLevel: e.target.value })
+                      }
+                      disabled={isSubmitting}
+                    >
+                      {awardLevelOptions.map((option) => (
+                        <option key={option} value={option}>
+                          {option}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="form-group">
             <label className="form-label required" htmlFor="activityDate">
@@ -513,7 +898,7 @@ export const CategoryIII = () => {
               id="cat3Doc"
               type="file"
               className="form-control"
-              accept=".pdf,.doc,.docx,.png,.jpg"
+              accept=".pdf,.png,.jpg,.jpeg"
               onChange={(e) => {
                 const file = e.target.files[0];
                 if (file) {

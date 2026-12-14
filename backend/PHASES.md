@@ -1,97 +1,64 @@
-# Faculty Profile Builder - Comprehensive Phase & Feature Breakdown
+# Faculty Profile Builder — Implementation Overview
 
-This document provides a breakdown of all system features, architecture modules, and execution phases for the **Faculty Profile Builder with Automated API Calculation System**, developed strictly with Python, Flask, and MySQL.
+This document describes how the bundled Flask backend is organised. The
+application is built with **Python, Flask and MongoDB** only. Scores are
+produced by the deterministic UGC 2018 Academic/Research Score engine; no
+AI/ML component evaluates or adjusts a faculty member's score.
 
----
-
-## Executive Phase Summary
-
-| Phase | Milestone | Scope & Deliverables | Status | Documentation |
-| :---: | :--- | :--- | :---: | :--- |
-| **Phase 1** | **Project Setup & Flask Configuration** | Application factory pattern, single-instance extensions (`SQLAlchemy`, `JWTManager`, `Migrate`, `CORS`), environment configs, error handlers, and discovery routes. | **COMPLETE** | [Phase 1 Docs](docs/phases/01_phase1_project_setup.md) |
-| **Phase 2** | **MySQL Database & Model Creation** | 17 relational database models, foreign key relationships, cascade rules, check constraints, Alembic migrations, and baseline seeder. | **COMPLETE** | [Phase 2 Docs](docs/phases/02_phase2_mysql_models.md) |
-| **Phase 3** | **Authentication & Role-Based Access Control** | PBKDF2/Werkzeug password hashing, JWT bearer tokens, server-side token revocation via `TokenBlocklist`, RBAC decorators, privilege escalation guards. | **COMPLETE** | [Phase 3 Docs](docs/phases/03_phase3_authentication_rbac.md) |
-| **Phase 4** | **Faculty Profile Management** | Personal details, unique employee ID, department binding, qualifications CRUD, experience CRUD, and dynamic experience breakdown calculator. | **COMPLETE** | [Phase 4 Docs](docs/phases/04_phase4_faculty_profile.md) |
-| **Phase 5** | **Academic Activity Management** | Categories I, II, and III activity tracking, active scoring rule lookups, raw score preview, draft/rejected editing, and submission lifecycle. | **COMPLETE** | [Phase 5 Docs](docs/phases/05_phase5_academic_activity.md) |
-| **Phase 6** | **Document Upload & Secure Storage** | Secure upload, dual-layer validation (extension + binary magic-number verification), UUID filename masking, traversal protection, authorized downloads. | **COMPLETE** | [Phase 6 Docs](docs/phases/06_phase6_document_management.md) |
-| **Phase 7** | **HOD Verification Workflow** | Department isolation, pending activity queue, verify/approve/reject with mandatory rejection remarks, document status sync, notifications, audit logging. | **COMPLETE** | [Phase 7 Docs](docs/phases/07_phase7_hod_verification.md) |
-| **Phase 8** | **Automated API Calculation Engine** | Pure deterministic Python calculation engine (no AI/ML), unit multipliers, author role weights, category caps, proportional scaling, snapshot history (`OFFICIAL` / `PROVISIONAL` / `SUPERSEDED`). | **COMPLETE** | [Phase 8 Docs](docs/phases/08_phase8_api_calculation_engine.md) |
-| **Phase 9** | **PDF Report Generation** | ReportLab PDF engine, Pandas data framing, institutional headers, category score tables, activity breakdown, and signature section. | **COMPLETE** | [Phase 9 Docs](docs/phases/09_phase9_pdf_reports.md) |
-| **Phase 10** | **REST API Testing & Documentation** | Automated Pytest suite (46 tests covering all flows, 100% passing), in-memory SQLite isolation, and detailed API documentation in `README.md`. | **COMPLETE** | [Phase 10 Docs](docs/phases/10_phase10_testing_documentation.md) |
-| **Phase 11** | **Integration, Localhost & Git Deployment** | MySQL database setup, migration upgrade, seeder execution, localhost server verification, and Git push to GitHub repository. | **COMPLETE** | [Phase 11 Docs](docs/phases/11_phase11_integration_deployment.md) |
+For setup instructions see [`README.md`](../README.md). For the scoring rules
+see [`docs/UGC_API_CALCULATION_METHODOLOGY.md`](../docs/UGC_API_CALCULATION_METHODOLOGY.md).
+For request/response shapes see [`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md).
 
 ---
 
-## Detailed Feature Verification Matrix
+## Architecture at a glance
 
-### 1. User Roles & Access Control
-- [x] **Faculty**:
-  - Self-registration with optional department binding (`POST /api/auth/register`)
-  - Authentication & JWT issuance (`POST /api/auth/login`)
-  - Token revocation (`POST /api/auth/logout`)
-  - Profile creation, inspection, and update (`/api/faculty/profile`)
-  - Educational qualifications CRUD (`/api/faculty/qualifications`)
-  - Work experience CRUD with automatic duration aggregation (`/api/faculty/experience`)
-  - Academic activity CRUD across Categories I, II, III (`/api/activities`)
-  - Activity submission for HOD review (`POST /api/activities/<id>/submit`)
-  - Evidence document upload with magic-number validation (`POST /api/documents/upload`)
-  - Deterministic score calculation execution & history inspection (`/api/calculations/*`)
-  - Official/provisional PDF score report download (`GET /api/calculations/report/pdf`)
-  - System notification tracking (`/api/auth/notifications`)
-- [x] **HOD (Head of Department)**:
-  - Scoped to departmental faculty only (`GET /api/hod/faculty`)
-  - Department faculty full profile inspection (`GET /api/hod/faculty/<id>/profile`)
-  - Pending activities review queue (`GET /api/hod/activities/pending`)
-  - Activity approval (`POST /api/hod/activities/<id>/approve` or `verify`)
-  - Activity rejection with mandatory remarks (`POST /api/hod/activities/<id>/reject` or `verify`)
-  - Remarks modification (`POST /api/hod/activities/<id>/remarks`)
-  - Department performance summary (`GET /api/hod/department-summary`)
-  - Standalone document verification (`PUT /api/hod/documents/<id>/verify`)
-  - Prohibited from verifying self activities.
-- [x] **Administrator**:
-  - User CRUD with role assignment and last-admin demotion safeguard (`/api/admin/users`)
-  - Department CRUD (`/api/admin/departments`)
-  - Academic Year CRUD with single-active enforcement (`/api/admin/academic-years`)
-  - Activity Category management and cap configuration (`/api/admin/categories`)
-  - API Scoring Rule CRUD and version management (`/api/admin/rules`)
-  - System key-value settings management (`/api/admin/settings`)
-  - System-wide audit log query and filtering (`GET /api/admin/audit-logs`)
-  - Real-time system health & entity summary (`GET /api/admin/system-summary`)
-  - Department performance comparative analytics (`GET /api/admin/reports/department-performance`)
-  - Institution-wide faculty score leaderboard (`GET /api/admin/reports/faculty-scores`)
-  - Batch score recalculation across all faculty (`POST /api/calculations/recalculate-all`)
+| Layer | Modules | Responsibility |
+| --- | --- | --- |
+| Application factory | `app/__init__.py`, `app/config.py` | Build the Flask app, load configuration, register blueprints, JWT callbacks, CORS, error handlers and the `/health` check. |
+| Persistence | `app/db.py` | Single PyMongo client, connection helpers and index creation. |
+| Routes | `app/routes/*.py` | Auth, faculty, activities, documents, scores, HOD, admin, reports, notifications and shared reference data. |
+| Services | `app/services/*.py` | UGC rule catalogue, calculator, calculation persistence, activity mapping and PDF generation. |
+| Serialisation | `app/serializers.py` | Convert BSON documents into the JSON shapes consumed by the React client. |
+| Utilities | `app/utils/*.py` | Auth/role guards, validation helpers, secure file handling, audit logging and response envelopes. |
+| Seed data | `seed.py` | Departments, academic years, categories, settings, UGC rules, demo users, activities and evidence files. |
+| Tests | `tests/*.py` | Pytest suite covering auth, profiles, activities, documents, scores, calculation rules, HOD/admin flows and security. |
 
-### 2. Deterministic Scoring Engine
-- [x] No AI/ML components or neural networks.
-- [x] Separated into `scoring_engine.py` (pure Python, zero web dependencies) and `api_calculation.py` (database orchestrator).
-- [x] Supports scoring units: `fixed`, `per_unit`, `per_hour`, `per_paper`, `per_book`, `per_chapter`, `per_patent`, `per_project`.
-- [x] Configurable co-author role weight multipliers (e.g. sole author: 1.0, first author: 0.7, co-author: 0.3).
-- [x] Per-activity cap enforcement (`max_score_per_activity`).
-- [x] Category cap enforcement (`max_score_limit`) with proportional half-up score reduction.
-- [x] Rule versioning (`rule_version`) captured per snapshot.
-- [x] Dual calculation modes: `VERIFIED_ONLY` (official, approved activities only) and `ALL_ACTIVITIES` (provisional preview).
-- [x] Calculation history stored immutably with superseding logic (`OFFICIAL`, `PROVISIONAL`, `SUPERSEDED`).
+---
 
-### 3. Document Management & Upload Security
-- [x] Allowed document types: certificates, publication proofs, appointment orders, experience certificates, workshop certificates, conference certificates, research project documents, general, other.
-- [x] File extension check (`pdf`, `png`, `jpg`, `jpeg`, `doc`, `docx`).
-- [x] Magic-number binary header signature verification.
-- [x] 16 MiB size ceiling (`MAX_CONTENT_LENGTH`).
-- [x] UUID-based storage names in `uploads/`.
-- [x] Directory traversal prevention using common path resolution.
-- [x] SHA-256 integrity checksum generation.
-- [x] Authorized download verification and verified document deletion protection.
+## Execution phases (current implementation)
 
-### 4. PDF Reporting
-- [x] Built using ReportLab and Pandas.
-- [x] Streams directly via HTTP without temporary file accumulation.
-- [x] Contains faculty profile header, academic year, evaluation type.
-- [x] Contains category totals table (raw, eligible, category cap, final).
-- [x] Contains activity itemized breakdown table with status, units, rule version, and HOD remarks.
-- [x] Formal sign-off lines for Faculty, HOD, and Committee Dean/Principal.
-- [x] Text escaping prevents XML styling injection.
+| Phase | Milestone | Key modules | Status |
+| :---: | :--- | :--- | :---: |
+| 1 | App factory, configuration, health check | `app/__init__.py`, `app/config.py` | Complete |
+| 2 | MongoDB connection, indexes and seed data | `app/db.py`, `seed.py` | Complete |
+| 3 | JWT authentication, roles and token blocklist | `app/routes/auth_routes.py`, `app/utils/auth.py` | Complete |
+| 4 | Faculty profile, qualifications and experience | `app/routes/faculty_routes.py` | Complete |
+| 5 | Category I/II/III activity lifecycle | `app/routes/activity_routes.py`, `app/services/activity_service.py` | Complete |
+| 6 | Evidence upload, validation and secure storage | `app/routes/document_routes.py`, `app/utils/file_handler.py` | Complete |
+| 7 | HOD verification and administrative management | `app/routes/hod_routes.py`, `app/routes/admin_routes.py` | Complete |
+| 8 | UGC 2018 Academic/Research Score engine | `app/services/ugc_rules.py`, `app/services/ugc_calculator.py`, `app/services/calculation_service.py` | Complete |
+| 9 | PDF reports and previews | `app/services/reports.py`, `app/routes/report_routes.py` | Complete |
+| 10 | Automated tests and API documentation | `tests/*`, `docs/API_CONTRACT.md` | Complete |
+| 11 | MongoDB deployment and local verification | `README.md`, `backend/.env.example` | Complete |
 
-### 5. Automated Pytest Test Suite
-- [x] 46 tests across 10 test modules.
-- [x] In-memory SQLite isolation.
-- [x] 100% test pass rate.
+---
+
+## Core principles
+
+1. **Deterministic scoring.** Every point value comes from the versioned UGC
+   2018 Table 2 catalogue. Official (`VERIFIED_ONLY`) calculations only award
+   points to HOD-approved activities with verified evidence; provisional
+   (`ALL_ACTIVITIES`) previews include draft and pending items.
+2. **Single database.** MongoDB is the only application database. There are no
+   SQLAlchemy models, migrations or SQL databases.
+3. **ObjectId handling.** MongoDB `ObjectId` values are serialised as JSON
+   strings, and the React client tolerates string identifiers.
+4. **Role-based access.** `faculty`, `hod` and `admin` roles are enforced on
+   every protected route; HOD access is scoped to the caller's department.
+5. **Secure evidence.** Uploads are checked by extension and binary signature,
+   stored under UUID filenames, hashed with SHA-256 and only served through
+   authenticated download endpoints.
+6. **Transparent reporting.** Every calculation stores its rule version,
+   framework, category breakdown, caps, eligibility checks and warnings so a
+   result can be reproduced and audited later.

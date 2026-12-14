@@ -16,8 +16,6 @@ htmlcov/
 .env
 .env.local
 .env.*.local
-mysql-local.ini
-.mysql-data/
 
 # Flask instance and databases
 instance/

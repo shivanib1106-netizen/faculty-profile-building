@@ -8,8 +8,9 @@ app = create_app(os.getenv("FLASK_ENV", "development"))
 
 @app.cli.command("seed-db")
 def seed_db_command():
-    """Create baseline departments, years, categories and demo accounts."""
+    """Create baseline reference data, UGC rules and demo accounts in MongoDB."""
     seed_database()
+    print("Seed complete.")
 
 
 if __name__ == "__main__":

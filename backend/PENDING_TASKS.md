@@ -1,39 +1,48 @@
-# Pending Tasks & Execution Roadmap
-## Faculty Profile Builder with Automated API Calculation System
+# Implementation Status
 
-This document outlines the evaluation of the existing codebase, identifies all pending tasks, and tracks their execution step-by-step to final completion and deployment to `https://github.com/shivanib1106-netizen/faculty-profile-building.git`.
+## Faculty Profile Builder with Automated UGC API Calculation
 
----
-
-## 1. Codebase Audit Summary
-
-- **Backend Framework**: Python 3.13 + Flask 3.0.3 strictly (no Django, FastAPI, Node, PHP).
-- **Database**: MySQL 8.x + Flask-SQLAlchemy + Flask-Migrate (18 relational tables, clean schema).
-- **Authentication & Security**: Flask-JWT-Extended, PBKDF2 password hashing, RBAC decorators, Server-side token blocklist.
-- **API Calculation Engine**: Pure deterministic Python scoring engine (`scoring_engine.py` + `api_calculation.py`), with author weights, category caps, and audit snapshots.
-- **Reporting**: ReportLab PDF generator + Pandas integration.
-- **Testing**: 46 automated Pytest tests passing.
-- **Remote Repository**: Contains React 18 UI with `API_CONTRACT.md`. Both frontend and backend need clean unification.
+The repository now ships a unified React frontend (`src/`) and Flask REST
+backend (`backend/`) on MongoDB. The older MySQL/SQLAlchemy task list has been
+retired because that stack was replaced during the MongoDB migration.
 
 ---
 
-## 2. Master Task List
+## Stack
 
-| Task ID | Task Description | Status |
+- **Backend framework**: Python 3.12+ and Flask 3.
+- **Database**: MongoDB via PyMongo (no relational database).
+- **Authentication**: Flask-JWT-Extended bearer tokens with a MongoDB token
+  blocklist and role-based access control (`faculty`, `hod`, `admin`).
+- **Scoring engine**: Deterministic UGC 2018 Academic/Research Score engine
+  (`app/services/ugc_rules.py`, `app/services/ugc_calculator.py`).
+- **Reporting**: ReportLab server-side PDF generation.
+- **Testing**: Pytest suite (65 tests) covering authentication, profiles,
+  activities, documents, scores, HOD/admin flows and security.
+
+---
+
+## Completed work
+
+| Task | Description | Status |
 | :---: | :--- | :---: |
-| **TASK-01** | **Codebase & Requirement Audit**: Verify all 17 sections of MASTER DEVELOPMENT PROMPT against current implementation. | **COMPLETED** |
-| **TASK-02** | **Remote Frontend Integration**: Merge `origin/main` (React frontend, `src/`, `package.json`, `docs/API_CONTRACT.md`) without losing any frontend code. | **IN PROGRESS** |
-| **TASK-03** | **Unified Configuration**: Merge `.gitignore` and `.env.example` to support both Flask backend and React frontend. | **PENDING** |
-| **TASK-04** | **API Contract Route Harmonization**: Implement companion endpoints & route aliases matching `docs/API_CONTRACT.md` (`/api/academic-years`, `/api/activity-categories`, `/api/config/upload`, `/api/scores*`, `/api/faculty/dashboard/summary`, `/api/faculty/profile/personal`, `/api/hod/verifications`, `/api/hod/summary`, `/api/notifications*`, `/api/auth/change-password`, `/api/reports/*`). | **PENDING** |
-| **TASK-05** | **Automated Test Suite Expansion**: Add comprehensive tests covering the harmonized routes and verify 100% pass rate. | **PENDING** |
-| **TASK-06** | **Local Database & Service Verification**: Verify MySQL database migrations and seeding via `seed.py` on local instance. | **PENDING** |
-| **TASK-07** | **Documentation Updates**: Update `README.md` and `PHASES.md` with complete backend + frontend integration instructions and full endpoint catalog. | **PENDING** |
-| **TASK-08** | **Git Staging & Commit**: Stage all unified source files following strict `.gitignore` rules (no secrets, no database data, no build caches). | **PENDING** |
-| **TASK-09** | **Remote Push**: Push verified, complete code to GitHub repository `https://github.com/shivanib1106-netizen/faculty-profile-building.git`. | **PENDING** |
+| 1 | Audit the repository and preserve the React frontend/API contract. | Complete |
+| 2 | Replace the relational backend with a Flask + PyMongo application factory. | Complete |
+| 3 | Implement JWT auth, roles, token blocklist and validation. | Complete |
+| 4 | Implement faculty profile, qualifications and experience. | Complete |
+| 5 | Implement Category I/II/III activities and HOD verification. | Complete |
+| 6 | Implement secure evidence upload with Pending/Verified/Rejected states. | Complete |
+| 7 | Implement the versioned UGC 2018 Table 2 scoring engine and history. | Complete |
+| 8 | Implement PDF report previews and downloads. | Complete |
+| 9 | Rebuild the MongoDB seeder with demo users, activities and evidence. | Complete |
+| 10 | Rebuild the Pytest suite and verify all tests pass. | Complete |
+| 11 | Update `README.md`, `backend/README.md`, `PHASES.md`, the API contract and the UGC methodology. | Complete |
+| 12 | Verify the app end to end (login, profile, activity, upload, score, PDF). | Complete |
 
----
+The active documentation lives in:
 
-## 3. Execution Log
-- *2026-11-14 12:15*: Audited codebase against Master Development Prompt (17 sections).
-- *2026-11-14 12:17*: Identified remote React frontend on `origin/main`.
-- *2026-11-14 12:20*: Initialized `PENDING_TASKS.md` tracking document.
+- [`README.md`](../README.md) — project setup and usage.
+- [`backend/README.md`](README.md) — backend setup, tests and endpoints.
+- [`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md) — request/response contract.
+- [`docs/UGC_API_CALCULATION_METHODOLOGY.md`](../docs/UGC_API_CALCULATION_METHODOLOGY.md)
+  — scoring methodology and rule provenance.

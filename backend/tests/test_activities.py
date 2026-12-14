@@ -1,83 +1,225 @@
-import pytest
+from __future__ import annotations
+
+from tests.conftest import headers
 
 
-def test_create_activity(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-
+def _activity_payload(year_label, **overrides):
     payload = {
-        'academic_year_id': sample_users['ay'].id,
-        'category_id': sample_users['cat1'].id,
-        'activity_type': 'LECTURES_TEACHING',
-        'title': 'Semester 1 - Advanced Database Systems',
-        'description': '40 hours of lecture and lab classes',
-        'activity_date': '2023-10-15',
-        'duration_or_units': 40.0
+        "categoryKey": "cat3",
+        "academicYear": year_label,
+        "title": "Test publication on explainable AI",
+        "activityType": "Research Publications",
+        "details": "Peer-reviewed journal article.",
+        "activityDate": "2026-08-15",
+        "durationOrUnits": 1,
+        "publicationType": "Journal Article",
+        "journalOrPublisher": "Elsevier",
+        "impactFactor": "1.2",
+        "authorCount": 1,
+        "authorshipRole": "Sole Author",
     }
-    res = client.post('/api/activities', json=payload, headers=headers)
-    assert res.status_code == 201
-    data = res.get_json()
-    assert data['success'] is True
-    assert data['activity']['status'] == 'DRAFT'
-    # 40 hours * 1.0 = 40.0 raw score
-    assert data['activity']['raw_score'] == 40.0
-    assert data['activity']['eligible_score'] == 0.0  # Draft has 0 eligible score initially
+    payload.update(overrides)
+    return payload
 
 
-def test_list_and_filter_activities(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
+def test_create_and_list_activities(client, faculty_headers, year_label):
+    created = client.post(
+        "/api/activities", headers=faculty_headers, json=_activity_payload(year_label)
+    )
+    assert created.status_code == 201, created.get_json()
+    activity = created.get_json()["data"]
+    assert activity["title"] == "Test publication on explainable AI"
+    assert activity["categoryKey"] == "cat3"
+    assert activity["academicYear"] == year_label
+    assert activity["status"] == "Draft"
+    assert activity["publicationType"] == "Journal Article"
 
-    # Create two activities
-    client.post('/api/activities', json={
-        'academic_year_id': sample_users['ay'].id,
-        'category_id': sample_users['cat1'].id,
-        'activity_type': 'LECTURES_TEACHING',
-        'title': 'Operating Systems Lecture',
-        'activity_date': '2023-09-01',
-        'duration_or_units': 20.0
-    }, headers=headers)
+    listed = client.get("/api/activities", headers=faculty_headers)
+    assert listed.status_code == 200
+    assert any(item["id"] == activity["id"] for item in listed.get_json())
 
-    client.post('/api/activities', json={
-        'academic_year_id': sample_users['ay'].id,
-        'category_id': sample_users['cat2'].id,
-        'activity_type': 'WORKSHOP_FDP',
-        'title': 'AICTE One-Week FDP on Deep Learning',
-        'activity_date': '2023-11-20',
-        'duration_or_units': 1.0
-    }, headers=headers)
+    filtered = client.get(
+        "/api/activities?status=Draft&category=cat3", headers=faculty_headers
+    )
+    assert filtered.status_code == 200
+    assert all(item["status"] == "Draft" for item in filtered.get_json())
 
-    # Filter by Cat 1
-    res_cat1 = client.get(f"/api/activities?category_id={sample_users['cat1'].id}", headers=headers)
-    assert res_cat1.status_code == 200
-    assert res_cat1.get_json()['count'] == 1
+    searched = client.get("/api/activities?search=explainable", headers=faculty_headers)
+    assert searched.status_code == 200
+    assert any(item["id"] == activity["id"] for item in searched.get_json())
 
-    # Filter by Cat 2
-    res_cat2 = client.get(f"/api/activities?category_id={sample_users['cat2'].id}", headers=headers)
-    assert res_cat2.status_code == 200
-    assert res_cat2.get_json()['count'] == 1
+    empty = client.get("/api/activities?status=Rejected", headers=faculty_headers)
+    assert empty.status_code == 200
+    assert all(item["status"] == "Rejected" for item in empty.get_json())
 
 
-def test_update_and_submit_activity(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
+def test_create_activity_validation(client, faculty_headers, year_label):
+    response = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, title=""),
+    )
+    assert response.status_code == 422
 
-    res_create = client.post('/api/activities', json={
-        'academic_year_id': sample_users['ay'].id,
-        'category_id': sample_users['cat3'].id,
-        'activity_type': 'RESEARCH_PAPER_JOURNAL',
-        'title': 'Optimized Cloud Scheduling',
-        'activity_date': '2023-12-05',
-        'duration_or_units': 1.0,
-        'co_author_role': 'Sole Author'
-    }, headers=headers)
-    act_id = res_create.get_json()['activity']['id']
+    response = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, categoryKey="cat9"),
+    )
+    assert response.status_code == 422
 
-    # Update title
-    res_update = client.put(f'/api/activities/{act_id}', json={
-        'title': 'Optimized Cloud Scheduling with Edge Computing'
-    }, headers=headers)
-    assert res_update.status_code == 200
-    assert res_update.get_json()['activity']['title'] == 'Optimized Cloud Scheduling with Edge Computing'
+    response = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, activityType=""),
+    )
+    assert response.status_code == 422
 
-    # Submit for verification
-    res_submit = client.post(f'/api/activities/{act_id}/submit', headers=headers)
-    assert res_submit.status_code == 200
-    assert res_submit.get_json()['activity']['status'] == 'SUBMITTED'
+    response = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, status="Approved"),
+    )
+    assert response.status_code == 422
+
+
+def test_update_and_delete_only_editable_activities(client, faculty_headers, year_label):
+    created = client.post(
+        "/api/activities", headers=faculty_headers, json=_activity_payload(year_label)
+    ).get_json()["data"]
+    activity_id = created["id"]
+
+    updated = client.put(
+        f"/api/activities/{activity_id}",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, title="Revised title", durationOrUnits=2),
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["data"]["title"] == "Revised title"
+    assert updated.get_json()["data"]["duration_or_units"] == 2
+    assert updated.get_json()["data"]["status"] == "Draft"
+
+    submitted = client.post(
+        f"/api/activities/{activity_id}/submit", headers=faculty_headers, json={}
+    )
+    assert submitted.status_code == 200
+    assert submitted.get_json()["data"]["status"] == "Pending"
+
+    blocked = client.put(
+        f"/api/activities/{activity_id}",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, title="Cannot edit"),
+    )
+    assert blocked.status_code == 409
+
+    blocked = client.delete(f"/api/activities/{activity_id}", headers=faculty_headers)
+    assert blocked.status_code == 409
+
+    second = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, title="Delete me"),
+    ).get_json()["data"]
+    deleted = client.delete(f"/api/activities/{second['id']}", headers=faculty_headers)
+    assert deleted.status_code == 200
+    missing = client.get(f"/api/activities/{second['id']}", headers=faculty_headers)
+    assert missing.status_code == 404
+
+
+def test_hod_verification_flow(client, faculty_headers, hod_headers, year_label):
+    activity = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, status="Pending", title="Verify me"),
+    ).get_json()["data"]
+
+    pending = client.get(
+        "/api/hod/verifications?status=Pending", headers=hod_headers
+    )
+    assert pending.status_code == 200
+    assert any(item["id"] == activity["id"] for item in pending.get_json())
+
+    rejected = client.post(
+        f"/api/hod/activities/{activity['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Rejected"},
+    )
+    assert rejected.status_code == 422
+
+    approved = client.post(
+        f"/api/hod/activities/{activity['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Approved", "remarks": "Evidence verified."},
+    )
+    assert approved.status_code == 200
+    assert approved.get_json()["data"]["status"] == "Approved"
+    assert approved.get_json()["data"]["hod_remarks"] == "Evidence verified."
+
+    again = client.post(
+        f"/api/hod/activities/{activity['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Rejected", "remarks": "Changed mind"},
+    )
+    assert again.status_code == 409
+
+
+def test_rejected_activity_can_be_revised_and_resubmitted(
+    client, faculty_headers, hod_headers, year_label
+):
+    activity = client.post(
+        "/api/activities",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, status="Pending"),
+    ).get_json()["data"]
+
+    rejected = client.post(
+        f"/api/hod/activities/{activity['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Rejected", "remarks": "Attach the acceptance letter."},
+    )
+    assert rejected.status_code == 200
+    assert rejected.get_json()["data"]["status"] == "Rejected"
+
+    revised = client.put(
+        f"/api/activities/{activity['id']}",
+        headers=faculty_headers,
+        json=_activity_payload(year_label, details="Acceptance letter attached."),
+    )
+    assert revised.status_code == 200
+    assert revised.get_json()["data"]["status"] == "Rejected"
+
+    resubmitted = client.post(
+        f"/api/activities/{activity['id']}/submit", headers=faculty_headers, json={}
+    )
+    assert resubmitted.status_code == 200
+    assert resubmitted.get_json()["data"]["status"] == "Pending"
+
+
+def test_activity_ownership_and_cross_department_guard(
+    client, faculty_headers, hod_headers, year_label
+):
+    activity = client.post(
+        "/api/activities", headers=faculty_headers, json=_activity_payload(year_label)
+    ).get_json()["data"]
+
+    other_headers = headers(client, "faculty2@college.edu")
+    response = client.get(f"/api/activities/{activity['id']}", headers=other_headers)
+    assert response.status_code == 404
+    response = client.delete(f"/api/activities/{activity['id']}", headers=other_headers)
+    assert response.status_code == 404
+
+    ece_headers = headers(client, "faculty3@college.edu")
+    external = client.post(
+        "/api/activities",
+        headers=ece_headers,
+        json=_activity_payload(year_label, title="ECE activity", status="Pending"),
+    ).get_json()["data"]
+    response = client.post(
+        f"/api/hod/activities/{external['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Approved", "remarks": "Not my department"},
+    )
+    assert response.status_code == 403
+
+    response = client.get("/api/activities/not-an-object-id", headers=faculty_headers)
+    assert response.status_code == 422

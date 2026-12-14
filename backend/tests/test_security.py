@@ -1,108 +1,139 @@
-"""Security-focused tests: token revocation, upload validation and RBAC."""
+from __future__ import annotations
 
-import io
+from datetime import timedelta
 
-from app.models.user import TokenBlocklist
+from flask_jwt_extended import create_access_token
+
+from app.db import get_db
+from tests.conftest import headers
+
+PROTECTED_ENDPOINTS = [
+    ("get", "/api/faculty/profile"),
+    ("get", "/api/faculty/dashboard/summary"),
+    ("get", "/api/activities"),
+    ("get", "/api/documents"),
+    ("get", "/api/scores"),
+    ("get", "/api/scores/history"),
+    ("get", "/api/hod/summary"),
+    ("get", "/api/admin/metrics"),
+    ("get", "/api/admin/users"),
+    ("get", "/api/reports/preview"),
+    ("get", "/api/notifications"),
+    ("get", "/api/academic-years"),
+]
 
 
-def test_logout_revokes_access_token(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
+def test_missing_and_invalid_tokens(client):
+    for method, path in PROTECTED_ENDPOINTS:
+        response = getattr(client, method)(path)
+        assert response.status_code == 401, path
+        assert response.get_json()["success"] is False
 
-    assert client.get('/api/auth/me', headers=headers).status_code == 200
+        response = getattr(client, method)(
+            path, headers={"Authorization": "Bearer invalid-token"}
+        )
+        assert response.status_code == 401, path
 
-    logout = client.post('/api/auth/logout', headers=headers)
-    assert logout.status_code == 200
-
-    # The same token must now be rejected by the blocklist loader.
-    reused = client.get('/api/auth/me', headers=headers)
-    assert reused.status_code == 401
-    assert 'revoked' in reused.get_json()['message'].lower()
-
-    assert TokenBlocklist.query.count() == 1
+    response = client.get(
+        "/api/faculty/profile", headers={"Authorization": "Token abc"}
+    )
+    assert response.status_code == 401
 
 
-def test_public_registration_cannot_create_admin(client):
-    response = client.post(
-        '/api/auth/register',
+def test_expired_token(client, app):
+    with app.app_context():
+        user = get_db().users.find_one({"email": "faculty@college.edu"})
+        token = create_access_token(
+            identity=str(user["_id"]), expires_delta=timedelta(seconds=-5)
+        )
+    response = client.get(
+        "/api/faculty/profile", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 401
+    assert "expired" in response.get_json()["message"].lower()
+
+
+def test_role_guards(client, faculty_headers, hod_headers, admin_headers):
+    matrix = [
+        (faculty_headers, "/api/hod/summary"),
+        (faculty_headers, "/api/admin/metrics"),
+        (hod_headers, "/api/faculty/profile"),
+        (hod_headers, "/api/admin/metrics"),
+        (admin_headers, "/api/faculty/profile"),
+        (admin_headers, "/api/hod/summary"),
+        (admin_headers, "/api/reports/preview"),
+        (hod_headers, "/api/reports/preview"),
+    ]
+    for token_headers, path in matrix:
+        response = client.get(path, headers=token_headers)
+        assert response.status_code == 403, (path, response.get_json())
+
+    assert client.get("/api/hod/summary", headers=hod_headers).status_code == 200
+    assert client.get("/api/admin/metrics", headers=admin_headers).status_code == 200
+    assert client.get("/api/documents", headers=hod_headers).status_code == 200
+    assert client.get("/api/notifications", headers=admin_headers).status_code == 200
+
+
+def test_deactivated_user_token_is_rejected(client, faculty_headers, app):
+    with app.app_context():
+        get_db().users.update_one(
+            {"email": "faculty@college.edu"}, {"$set": {"is_active": False}}
+        )
+    response = client.get("/api/faculty/profile", headers=faculty_headers)
+    assert response.status_code == 401
+
+
+def test_responses_never_expose_password_hashes(client, faculty_headers, admin_headers, hod_headers):
+    responses = [
+        client.get("/api/auth/me", headers=faculty_headers),
+        client.get("/api/admin/users", headers=admin_headers),
+        client.get("/api/hod/faculty", headers=hod_headers),
+    ]
+    for response in responses:
+        assert response.status_code == 200
+        body = response.get_data(as_text=True)
+        assert "password_hash" not in body
+        assert "passwordHash" not in body
+        assert '"password"' not in body
+
+
+def test_profile_update_cannot_escalate_privileges(client, faculty_headers):
+    response = client.put(
+        "/api/faculty/profile/personal",
+        headers=faculty_headers,
         json={
-            'username': 'sneaky_admin',
-            'email': 'sneaky@test.edu',
-            'password': 'Password123!',
-            'role': 'admin',
+            "fullName": "Dr. Ramesh Sharma",
+            "role": "admin",
+            "is_active": False,
+            "employeeId": "HACKED",
+            "departmentId": "000000000000000000000000",
         },
     )
-    assert response.status_code == 403
-    assert response.get_json()['success'] is False
+    assert response.status_code == 422
 
-
-def test_faculty_cannot_use_admin_endpoints(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-    assert client.get('/api/admin/users', headers=headers).status_code == 403
-    assert client.get('/api/admin/rules', headers=headers).status_code == 403
-    assert client.get('/api/admin/audit-logs', headers=headers).status_code == 403
-
-
-def test_hod_cannot_use_admin_endpoints(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['hod'].id)
-    assert client.get('/api/admin/users', headers=headers).status_code == 403
-    assert client.get('/api/admin/settings', headers=headers).status_code == 403
-
-
-def test_faculty_cannot_view_another_profile(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['faculty'].id)
-    response = client.get(
-        f"/api/faculty/profile?faculty_id={sample_users['faculty_ece'].id}",
-        headers=headers,
-    )
-    assert response.status_code == 403
-
-
-def test_hod_can_view_own_department_only(client, sample_users, auth_headers):
-    headers = auth_headers(sample_users['hod'].id)
-    own = client.get(
-        f"/api/faculty/profile?faculty_id={sample_users['faculty'].id}", headers=headers
-    )
-    other = client.get(
-        f"/api/faculty/profile?faculty_id={sample_users['faculty_ece'].id}",
-        headers=headers,
-    )
-    # Neither profile exists yet, but department isolation is evaluated first.
-    assert own.status_code == 404
-    assert other.status_code == 403
-
-
-def test_upload_rejects_content_mismatched_with_extension(
-    client, sample_users, auth_headers
-):
-    headers = auth_headers(sample_users['faculty'].id)
-    response = client.post(
-        '/api/documents/upload',
-        data={
-            'file': (io.BytesIO(b"This is plain text, not a PDF"), 'fake.pdf'),
-            'document_type': 'general',
+    response = client.put(
+        "/api/faculty/profile/personal",
+        headers=faculty_headers,
+        json={
+            "fullName": "Dr. Ramesh Sharma",
+            "role": "admin",
+            "is_active": False,
         },
-        content_type='multipart/form-data',
-        headers=headers,
     )
-    assert response.status_code == 400
-    assert 'does not match' in response.get_json()['message']
+    assert response.status_code == 200
+
+    me = client.get("/api/auth/me", headers=faculty_headers).get_json()
+    assert me["role"] == "faculty"
+    assert me["status"] == "active"
+    assert me["employeeId"] == "FAC101"
 
 
-def test_upload_requires_authentication(client):
-    response = client.post(
-        '/api/documents/upload',
-        data={
-            'file': (io.BytesIO(b"%PDF-1.4 content"), 'certificate.pdf'),
-            'document_type': 'general',
-        },
-        content_type='multipart/form-data',
-    )
-    assert response.status_code == 401
-
-
-def test_invalid_token_is_rejected(client):
-    response = client.get(
-        '/api/auth/me', headers={'Authorization': 'Bearer not-a-real-token'}
-    )
-    assert response.status_code == 401
-    assert response.get_json()['success'] is False
+def test_invalid_object_ids_return_validation_errors(client, faculty_headers):
+    for path in [
+        "/api/activities/not-an-id",
+        "/api/documents/not-an-id/download",
+        "/api/scores/history/not-an-id",
+    ]:
+        response = client.get(path, headers=faculty_headers)
+        assert response.status_code == 422, path
+        assert response.get_json()["success"] is False

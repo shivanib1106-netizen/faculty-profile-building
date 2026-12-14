@@ -1,753 +1,462 @@
-from datetime import date
+"""Faculty profile, qualification, experience and dashboard routes."""
+from __future__ import annotations
 
+from bson import ObjectId
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
-from app.extensions import db
-from app.models.department import Department
-from app.models.faculty import FacultyProfile, Qualification, WorkExperience
-from app.models.user import User
-from app.services.audit_service import AuditService
-from app.utils.decorators import get_current_authenticated_user, role_required
-from app.utils.validators import (
-    before_today,
-    parse_bool,
+from app.db import get_db
+from app.errors import ConflictError, NotFoundError, ValidationError
+from app.serializers import activity_dict, experience_dict, profile_dict, qualification_dict
+from app.services.activity_service import resolve_year
+from app.services.calculation_service import dashboard_score
+from app.utils.activity_log import write_audit
+from app.utils.auth import current_user, lookup_department, role_required
+from app.utils.helpers import (
+    clean_str,
+    date_to_bson,
+    iso_date,
+    now_utc,
     parse_date,
     validate_email,
-    validate_required_fields,
 )
+from app.utils.responses import json_body, success
 
 faculty_bp = Blueprint("faculty", __name__, url_prefix="/api/faculty")
 
 
-def _clean_required_text(value):
-    return str(value).strip() if value is not None else ""
-
-
-@faculty_bp.post("/profile")
-@role_required("faculty")
-def create_profile():
-    user = get_current_authenticated_user()
-    if user.faculty_profile:
-        return jsonify(
-            {
-                "success": False,
-                "message": "Profile already exists. Use PUT to update it.",
-            }
-        ), 409
-
-    data = request.get_json(silent=True) or {}
-    required = [
-        "employee_id",
-        "department_id",
-        "designation",
-        "first_name",
-        "last_name",
-        "date_of_joining",
-        "contact_number",
-    ]
-    valid, missing = validate_required_fields(data, required)
-    if not valid:
-        return jsonify(
-            {"success": False, "message": f"Missing required fields: {', '.join(missing)}"}
-        ), 400
-
-    employee_id = _clean_required_text(data.get("employee_id"))
-    if len(employee_id) > 50:
-        return jsonify({"success": False, "message": "employee_id is too long."}), 400
-    if FacultyProfile.query.filter_by(employee_id=employee_id).first():
-        return jsonify({"success": False, "message": "Employee ID already registered."}), 409
-
-    try:
-        department_id = int(data.get("department_id"))
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "message": "department_id must be an integer."}), 400
-    department = db.session.get(Department, department_id)
-    if not department:
-        return jsonify({"success": False, "message": "Invalid department_id."}), 400
-
-    joining_date, error = parse_date(data.get("date_of_joining"), "date_of_joining")
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-    today_valid, today_error = before_today(joining_date, "date_of_joining")
-    if not today_valid:
-        return jsonify({"success": False, "message": today_error}), 400
-
-    birth_date = None
-    if data.get("date_of_birth"):
-        birth_date, error = parse_date(data["date_of_birth"], "date_of_birth")
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        birth_valid, birth_error = before_today(birth_date, "date_of_birth")
-        if not birth_valid:
-            return jsonify({"success": False, "message": birth_error}), 400
-
-    alternate_email = (data.get("alternate_email") or "").strip().lower() or None
-    if alternate_email:
-        if not validate_email(alternate_email):
-            return jsonify(
-                {"success": False, "message": "Invalid alternate_email format."}
-            ), 400
-        if User.query.filter_by(email=alternate_email).first():
-            return jsonify(
-                {"success": False, "message": "alternate_email is already in use."}
-            ), 409
-
-    profile = FacultyProfile(
-        user_id=user.id,
-        employee_id=employee_id,
-        department_id=department.id,
-        designation=_clean_required_text(data.get("designation")),
-        first_name=_clean_required_text(data.get("first_name")),
-        last_name=_clean_required_text(data.get("last_name")),
-        date_of_birth=birth_date,
-        gender=data.get("gender"),
-        blood_group=data.get("blood_group"),
-        date_of_joining=joining_date,
-        contact_number=_clean_required_text(data.get("contact_number"))[:20],
-        alternate_email=alternate_email,
-        address=data.get("address"),
-        research_interests=data.get("research_interests"),
-        professional_memberships=data.get("professional_memberships"),
-        subjects_handled=data.get("subjects_handled"),
-    )
-    user.department_id = department.id
-    db.session.add(profile)
-    db.session.commit()
-
-    AuditService.log_action(
-        user_id=user.id,
-        action="PROFILE_CREATED",
-        target_entity="FacultyProfile",
-        target_id=profile.id,
-        details=f"Profile created for {profile.full_name} ({profile.employee_id}).",
-    )
-    return jsonify(
-        {
-            "success": True,
-            "message": "Faculty profile created successfully.",
-            "profile": profile.to_dict(),
+def _own_profile(user):
+    db = get_db()
+    profile = db.faculty_profiles.find_one({"user_id": user["_id"]})
+    if not profile:
+        now = now_utc()
+        parts = (user.get("name") or "").split(" ", 1)
+        profile = {
+            "user_id": user["_id"],
+            "employee_id": user.get("employee_id"),
+            "first_name": parts[0],
+            "last_name": parts[1] if len(parts) > 1 else "",
+            "department_id": user.get("department_id"),
+            "designation": user.get("designation"),
+            "discipline_group": "science",
+            "created_at": now,
+            "updated_at": now,
         }
-    ), 201
+        profile["_id"] = db.faculty_profiles.insert_one(profile).inserted_id
+    return profile
+
+
+def _qualifications(user_id):
+    return list(
+        get_db()
+        .qualifications.find({"user_id": user_id})
+        .sort([("year_of_passing", -1), ("created_at", -1)])
+    )
+
+
+def _experience(user_id):
+    return list(
+        get_db()
+        .teaching_experience.find({"user_id": user_id})
+        .sort([("from_date", -1), ("created_at", -1)])
+    )
+
+
+def _completion_percentage(profile, qualifications, experience, activity_count):
+    checks = [
+        bool(profile.get("first_name") or profile.get("last_name")),
+        bool(profile.get("date_of_birth")),
+        bool(profile.get("gender")),
+        bool(profile.get("contact_number")),
+        bool(profile.get("address")),
+        bool(profile.get("date_of_joining")),
+        bool(profile.get("research_interests")),
+        bool(profile.get("designation")),
+        bool(qualifications),
+        bool(experience),
+        activity_count > 0,
+    ]
+    return round(sum(1 for item in checks if item) / len(checks) * 100)
 
 
 @faculty_bp.get("/profile")
 @jwt_required()
-def get_profile():
-    current_user = get_current_authenticated_user()
-    if not current_user:
-        return jsonify({"success": False, "message": "User not found."}), 404
-
-    target_id = request.args.get("faculty_id")
-    if target_id and target_id != str(current_user.id):
-        try:
-            target_user = db.session.get(User, int(target_id))
-        except (TypeError, ValueError):
-            return jsonify({"success": False, "message": "Invalid faculty_id."}), 400
-        if not target_user:
-            return jsonify({"success": False, "message": "Requested faculty not found."}), 404
-        if current_user.role == "admin":
-            profile = target_user.faculty_profile
-        elif current_user.role == "hod":
-            if current_user.department_id != target_user.department_id:
-                return jsonify(
-                    {
-                        "success": False,
-                        "message": "Forbidden: HOD can only view profiles in the assigned department.",
-                    }
-                ), 403
-            profile = target_user.faculty_profile
-        else:
-            return jsonify(
-                {"success": False, "message": "Forbidden: you can only view your own profile."}
-            ), 403
-    else:
-        profile = current_user.faculty_profile
-
-    if not profile:
-        return jsonify(
-            {"success": False, "message": "Faculty profile not found. Please create one."}
-        ), 404
-
-    profile_dict = profile.to_dict(include_relations=True)
-    return jsonify(
-        {
-            "success": True,
-            "profile": profile_dict,
-            "personalInfo": profile_dict.get("personalInfo", {}),
-            "qualifications": profile_dict.get("qualifications", []),
-            "experience": profile_dict.get("work_experiences", []),
-        }
-    ), 200
-
-
-@faculty_bp.put("/profile")
 @role_required("faculty")
-def update_profile():
-    user = get_current_authenticated_user()
-    profile = user.faculty_profile
-    if not profile:
-        return jsonify({"success": False, "message": "Faculty profile not found."}), 404
-
-    data = request.get_json(silent=True) or {}
-    if not data:
-        return jsonify({"success": False, "message": "No update fields supplied."}), 400
-
-    text_fields = [
-        "designation",
-        "first_name",
-        "last_name",
-        "contact_number",
-        "gender",
-        "blood_group",
-        "address",
-        "research_interests",
-        "professional_memberships",
-        "subjects_handled",
-    ]
-    for field in text_fields:
-        if field in data:
-            value = data[field]
-            if field in {"designation", "first_name", "last_name", "contact_number"}:
-                value = _clean_required_text(value)
-                if not value:
-                    return jsonify(
-                        {"success": False, "message": f"{field} cannot be empty."}
-                    ), 400
-            setattr(profile, field, value)
-
-    for field in ("date_of_birth", "date_of_joining"):
-        if field in data:
-            parsed, error = parse_date(data[field], field)
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            valid, date_error = before_today(parsed, field)
-            if not valid:
-                return jsonify({"success": False, "message": date_error}), 400
-            setattr(profile, field, parsed)
-
-    if "alternate_email" in data:
-        alternate_email = (data.get("alternate_email") or "").strip().lower() or None
-        if alternate_email and not validate_email(alternate_email):
-            return jsonify(
-                {"success": False, "message": "Invalid alternate_email format."}
-            ), 400
-        profile.alternate_email = alternate_email
-
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="PROFILE_UPDATED",
-        target_entity="FacultyProfile",
-        target_id=profile.id,
-        details="Faculty updated their profile.",
-    )
+def get_profile():
+    user = current_user()
+    profile = _own_profile(user)
     return jsonify(
-        {
-            "success": True,
-            "message": "Profile updated successfully.",
-            "profile": profile.to_dict(),
-        }
-    ), 200
+        profile_dict(
+            profile,
+            user,
+            department=lookup_department(user.get("department_id")),
+            qualifications=_qualifications(user["_id"]),
+            experience=_experience(user["_id"]),
+        )
+    )
 
 
 @faculty_bp.put("/profile/personal")
+@jwt_required()
 @role_required("faculty")
-def update_personal_info():
-    user = get_current_authenticated_user()
-    profile = user.faculty_profile
-    if not profile:
-        return jsonify({"success": False, "message": "Faculty profile not found."}), 404
+def update_personal():
+    user = current_user()
+    profile = _own_profile(user)
+    data = json_body()
+    db = get_db()
 
-    data = request.get_json(silent=True) or {}
-    if not data:
-        return jsonify({"success": False, "message": "No update fields supplied."}), 400
-
-    if data.get("fullName"):
-        parts = data["fullName"].strip().split(" ", 1)
-        profile.first_name = parts[0]
-        if len(parts) > 1:
-            profile.last_name = parts[1]
-    if data.get("first_name"):
-        profile.first_name = data["first_name"].strip()
-    if data.get("last_name"):
-        profile.last_name = data["last_name"].strip()
-    if data.get("phone") or data.get("contact_number"):
-        profile.contact_number = (data.get("phone") or data.get("contact_number")).strip()
-    if data.get("designation"):
-        profile.designation = data["designation"].strip()
-    if data.get("address"):
-        profile.address = data["address"].strip()
-    if data.get("gender"):
-        profile.gender = data["gender"].strip()
-    if data.get("bloodGroup") or data.get("blood_group"):
-        profile.blood_group = (data.get("bloodGroup") or data.get("blood_group")).strip()
-    if data.get("alternateEmail") or data.get("alternate_email"):
-        profile.alternate_email = (data.get("alternateEmail") or data.get("alternate_email")).strip().lower()
-    if data.get("researchInterests") or data.get("research_interests"):
-        profile.research_interests = (data.get("researchInterests") or data.get("research_interests")).strip()
-    if data.get("teachingInterests") or data.get("subjects_handled"):
-        profile.subjects_handled = (data.get("teachingInterests") or data.get("subjects_handled")).strip()
-
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="PROFILE_PERSONAL_UPDATED",
-        target_entity="FacultyProfile",
-        target_id=profile.id,
-        details="Faculty updated personal information.",
+    first = data.get("firstName")
+    last = data.get("lastName")
+    full_name = clean_str(
+        data.get("fullName") or data.get("full_name"), "Full name", max_length=150
     )
-    profile_dict = profile.to_dict()
-    return jsonify({
-        "success": True,
-        "message": "Personal information updated successfully.",
-        "data": profile_dict.get("personalInfo", profile_dict),
-    }), 200
+    if not full_name and (first or last):
+        full_name = f"{clean_str(first, 'First name', max_length=75)} {clean_str(last, 'Last name', max_length=75)}".strip()
+    if full_name:
+        parts = full_name.split(" ", 1)
+        if not data.get("firstName"):
+            data["firstName"] = parts[0]
+        if len(parts) > 1 and not data.get("lastName"):
+            data["lastName"] = parts[1]
+
+    updates = {}
+    mapping = {
+        "date_of_birth": ("dateOfBirth", "date_of_birth", True),
+        "date_of_joining": ("dateOfJoining", "date_of_joining", True),
+        "gender": ("gender", "gender", False),
+        "blood_group": ("bloodGroup", "blood_group", False),
+        "address": ("address", "address", False),
+        "alternate_email": ("alternateEmail", "alternate_email", False),
+        "research_interests": ("researchInterests", "research_interests", False),
+        "professional_memberships": ("professionalMemberships", "professional_memberships", False),
+        "subjects_handled": ("subjectsHandled", "subjects_handled", False),
+        "discipline_group": ("disciplineGroup", "discipline_group", False),
+        "photograph": ("photograph", "photograph", False),
+    }
+    for field, (camel, snake, is_date) in mapping.items():
+        value = data.get(camel, data.get(snake))
+        if value is not None:
+            if is_date:
+                updates[field] = date_to_bson(parse_date(value, camel or snake))
+            else:
+                updates[field] = clean_str(value, camel or snake, max_length=2000)
+
+    if data.get("firstName") is not None:
+        updates["first_name"] = clean_str(data.get("firstName"), "First name", max_length=75)
+    if data.get("lastName") is not None:
+        updates["last_name"] = clean_str(data.get("lastName"), "Last name", max_length=75)
+
+    user_updates = {}
+    if full_name:
+        user_updates["name"] = full_name
+    phone = data.get("phone", data.get("contactNumber", data.get("contact_number")))
+    if phone is not None:
+        phone_value = clean_str(phone, "Phone", max_length=30)
+        updates["contact_number"] = phone_value
+        user_updates["phone"] = phone_value
+    if data.get("email") is not None:
+        email = validate_email(data.get("email"))
+        conflict = db.users.find_one({"_id": {"$ne": user["_id"]}, "email": email})
+        if conflict:
+            raise ConflictError("Another account already uses this email address.")
+        user_updates["email"] = email
+    designation = data.get("designation")
+    if designation is not None:
+        designation_value = clean_str(designation, "Designation", max_length=120)
+        updates["designation"] = designation_value
+        user_updates["designation"] = designation_value
+    department_id = data.get("departmentId") or data.get("department_id")
+    if department_id:
+        department = lookup_department(department_id)
+        if not department:
+            raise ValidationError("Department not found.")
+        updates["department_id"] = department["_id"]
+        user_updates["department_id"] = department["_id"]
+
+    updates["updated_at"] = now_utc()
+    db.faculty_profiles.update_one({"_id": profile["_id"]}, {"$set": updates})
+    if user_updates:
+        user_updates["updated_at"] = now_utc()
+        db.users.update_one({"_id": user["_id"]}, {"$set": user_updates})
+        user = db.users.find_one({"_id": user["_id"]})
+    profile = db.faculty_profiles.find_one({"_id": profile["_id"]})
+    write_audit(user, "PROFILE_UPDATED", user.get("employee_id"))
+
+    payload = profile_dict(
+        profile,
+        user,
+        department=lookup_department(user.get("department_id")),
+        qualifications=_qualifications(user["_id"]),
+        experience=_experience(user["_id"]),
+    )
+    return success(payload["personalInfo"], "Profile updated successfully.")
 
 
-@faculty_bp.get("/dashboard/summary")
+# --------------------------------------------------------------- qualifications
+@faculty_bp.get("/qualifications")
+@jwt_required()
 @role_required("faculty")
-def get_dashboard_summary():
-    user = get_current_authenticated_user()
-    profile = user.faculty_profile
-    if not profile:
-        return jsonify({"success": False, "message": "Faculty profile not found."}), 404
+def list_qualifications():
+    user = current_user()
+    return jsonify([qualification_dict(item) for item in _qualifications(user["_id"])])
 
-    from app.models.activity import AcademicActivity
-    from app.models.academic_year import AcademicYear
-    from app.services.api_calculation import APICalculationEngine
 
-    activities = AcademicActivity.query.filter_by(faculty_id=user.id).all()
-    total_activities = len(activities)
-    submitted = [a for a in activities if a.status in {"SUBMITTED", "APPROVED", "REJECTED"}]
-    approved = [a for a in activities if a.status == "APPROVED"]
-    pending = [a for a in activities if a.status == "SUBMITTED"]
-    rejected = [a for a in activities if a.status == "REJECTED"]
-    draft = [a for a in activities if a.status == "DRAFT"]
-
-    stats = {
-        "totalSubmitted": len(submitted),
-        "totalActivities": total_activities,
-        "approved": len(approved),
-        "pending": len(pending),
-        "rejected": len(rejected),
-        "draft": len(draft),
+def _qualification_values(data):
+    degree = clean_str(data.get("degree"), "Degree", required=True, max_length=150)
+    specialization = clean_str(
+        data.get("specialization"), "Specialization", max_length=200
+    )
+    institution = clean_str(
+        data.get("institution") or data.get("university") or data.get("boardUniversity"),
+        "Institution / university",
+        max_length=200,
+    )
+    year_raw = clean_str(
+        data.get("yearOfPassing", data.get("year_of_passing")),
+        "Year of passing",
+        max_length=20,
+    )
+    year = None
+    if year_raw:
+        digits = "".join(ch for ch in year_raw if ch.isdigit())
+        if len(digits) == 4:
+            year = int(digits)
+        elif digits:
+            raise ValidationError("Year of passing must be a 4-digit year.")
+    percentage = clean_str(
+        data.get("percentageOrCgpa", data.get("percentage_or_cgpa")),
+        "Percentage / CGPA",
+        max_length=50,
+    )
+    return {
+        "degree": degree,
+        "specialization": specialization,
+        "institution": institution,
+        "board_university": institution,
+        "year_of_passing": year,
+        "percentage_or_cgpa": percentage,
     }
 
-    filled_fields = sum(1 for v in [
-        profile.first_name, profile.last_name, profile.employee_id,
-        profile.designation, profile.contact_number, profile.date_of_joining,
-        profile.department_id, profile.address, profile.research_interests
-    ] if v)
-    has_quals = 1 if profile.qualifications else 0
-    has_exp = 1 if profile.work_experiences else 0
-    completion_pct = int(round(((filled_fields / 9.0) * 0.7 + (has_quals * 0.15) + (has_exp * 0.15)) * 100))
 
-    active_year = AcademicYear.query.filter_by(is_active=True).first()
-    api_score = None
-    if active_year:
-        try:
-            calc = APICalculationEngine.calculate_faculty_api(
-                faculty_id=user.id,
-                academic_year_id=active_year.id,
-                calculation_type="VERIFIED_ONLY",
-                user_id=user.id,
-                save_history=False,
-            )
-            api_score = {
-                "academicYear": active_year.year_label,
-                "calculationDate": calc.get("calculation_date", "")[:10],
-                "verificationStatus": "Verified" if approved else "Provisional",
-                "overallScore": {
-                    "totalClaimed": calc.get("total_raw_score", 0),
-                    "totalApproved": calc.get("total_eligible_score", 0),
-                    "applicableCap": 230,
-                    "finalAccepted": calc.get("total_final_score", 0),
-                },
-                "categories": [
-                    {
-                        "key": "cat1",
-                        "title": "Category I – Teaching, Learning and Evaluation",
-                        "totalActivities": sum(1 for a in activities if a.category and "I" in a.category.category_code and "II" not in a.category.category_code and "III" not in a.category.category_code),
-                        "approvedActivities": sum(1 for a in approved if a.category and "I" in a.category.category_code and "II" not in a.category.category_code and "III" not in a.category.category_code),
-                        "rawScore": calc.get("category_1", {}).get("raw", 0),
-                        "eligibleScore": calc.get("category_1", {}).get("eligible", 0),
-                        "applicableCap": calc.get("category_1", {}).get("cap_applied") or 100,
-                        "finalScore": calc.get("category_1", {}).get("final", 0),
-                        "status": "Verified",
-                    },
-                    {
-                        "key": "cat2",
-                        "title": "Category II – Co-curricular & Professional Development",
-                        "totalActivities": sum(1 for a in activities if a.category and "II" in a.category.category_code and "III" not in a.category.category_code),
-                        "approvedActivities": sum(1 for a in approved if a.category and "II" in a.category.category_code and "III" not in a.category.category_code),
-                        "rawScore": calc.get("category_2", {}).get("raw", 0),
-                        "eligibleScore": calc.get("category_2", {}).get("eligible", 0),
-                        "applicableCap": calc.get("category_2", {}).get("cap_applied") or 50,
-                        "finalScore": calc.get("category_2", {}).get("final", 0),
-                        "status": "Verified",
-                    },
-                    {
-                        "key": "cat3",
-                        "title": "Category III – Research and Academic Contributions",
-                        "totalActivities": sum(1 for a in activities if a.category and "III" in a.category.category_code),
-                        "approvedActivities": sum(1 for a in approved if a.category and "III" in a.category.category_code),
-                        "rawScore": calc.get("category_3", {}).get("raw", 0),
-                        "eligibleScore": calc.get("category_3", {}).get("eligible", 0),
-                        "applicableCap": calc.get("category_3", {}).get("cap_applied") or 80,
-                        "finalScore": calc.get("category_3", {}).get("final", 0),
-                        "status": "Verified",
-                    },
-                ],
-            }
-        except Exception:
-            api_score = None
-
-    recent = AcademicActivity.query.filter_by(faculty_id=user.id).order_by(
-        AcademicActivity.created_at.desc()
-    ).limit(6).all()
-
-    profile_dict = profile.to_dict()
-    return jsonify({
-        "profile": profile_dict.get("personalInfo", profile_dict),
-        "personalInfo": profile_dict.get("personalInfo", profile_dict),
-        "completionPercentage": completion_pct,
-        "stats": stats,
-        "apiScore": api_score,
-        "recentActivities": [a.to_dict() for a in recent],
-    }), 200
-
-
-@faculty_bp.route("/qualifications", methods=["GET", "POST"])
+@faculty_bp.post("/qualifications")
+@jwt_required()
 @role_required("faculty")
-def manage_qualifications():
-    user = get_current_authenticated_user()
-    profile = user.faculty_profile
-    if not profile:
-        return jsonify(
-            {
-                "success": False,
-                "message": "Create a faculty profile before managing qualifications.",
-            }
-        ), 400
+def add_qualification():
+    user = current_user()
+    db = get_db()
+    profile = _own_profile(user)
+    now = now_utc()
+    doc = {
+        **_qualification_values(json_body()),
+        "user_id": user["_id"],
+        "faculty_profile_id": profile["_id"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.qualifications.insert_one(doc).inserted_id
+    write_audit(user, "QUALIFICATION_ADDED", doc.get("degree"))
+    return success(qualification_dict(doc), "Qualification added successfully.", 201)
 
-    if request.method == "GET":
-        qualifications = Qualification.query.filter_by(
-            faculty_profile_id=profile.id
-        ).order_by(Qualification.year_of_passing.desc()).all()
-        q_list = [item.to_dict() for item in qualifications]
-        return jsonify(
-            {
-                "success": True,
-                "qualifications": q_list,
-                "data": q_list,
-            }
-        ), 200
 
-    data = request.get_json(silent=True) or {}
-    university = _clean_required_text(data.get("board_university") or data.get("university"))
-    degree = _clean_required_text(data.get("degree"))
-    institution = _clean_required_text(data.get("institution") or university)
-    year_raw = data.get("year_of_passing") or data.get("yearOfPassing")
-    if not (degree and institution and university and year_raw):
-        return jsonify({"success": False, "message": "Missing required qualification fields."}), 400
-
+def _owned_qualification(record_id, user):
     try:
-        year_of_passing = int(year_raw)
-    except (TypeError, ValueError):
-        return jsonify(
-            {"success": False, "message": "year_of_passing must be an integer."}
-        ), 400
-    if not 1900 <= year_of_passing <= date.today().year + 1:
-        return jsonify(
-            {"success": False, "message": "year_of_passing is outside a valid range."}
-        ), 400
+        record = get_db().qualifications.find_one(
+            {"_id": ObjectId(str(record_id)), "user_id": user["_id"]}
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid qualification id.") from exc
+    if not record:
+        raise NotFoundError("Qualification not found.")
+    return record
 
-    qualification = Qualification(
-        faculty_profile_id=profile.id,
-        degree=degree,
-        specialization=data.get("specialization"),
-        institution=institution,
-        board_university=university,
-        year_of_passing=year_of_passing,
-        percentage_or_cgpa=data.get("percentage_or_cgpa") or data.get("percentageOrCgpa"),
+
+@faculty_bp.put("/qualifications/<record_id>")
+@jwt_required()
+@role_required("faculty")
+def update_qualification(record_id):
+    user = current_user()
+    record = _owned_qualification(record_id, user)
+    db = get_db()
+    values = _qualification_values(json_body())
+    values["updated_at"] = now_utc()
+    db.qualifications.update_one({"_id": record["_id"]}, {"$set": values})
+    write_audit(user, "QUALIFICATION_UPDATED", values.get("degree"))
+    return success(
+        qualification_dict(db.qualifications.find_one({"_id": record["_id"]})),
+        "Qualification updated successfully.",
     )
-    db.session.add(qualification)
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="QUALIFICATION_ADDED",
-        target_entity="Qualification",
-        target_id=qualification.id,
-        details=f"Added qualification {qualification.degree}.",
+
+
+@faculty_bp.delete("/qualifications/<record_id>")
+@jwt_required()
+@role_required("faculty")
+def delete_qualification(record_id):
+    user = current_user()
+    record = _owned_qualification(record_id, user)
+    get_db().qualifications.delete_one({"_id": record["_id"]})
+    write_audit(user, "QUALIFICATION_DELETED", record.get("degree"))
+    return success(message="Qualification deleted successfully.")
+
+
+# ------------------------------------------------------------------- experience
+@faculty_bp.get("/experience")
+@jwt_required()
+@role_required("faculty")
+def list_experience():
+    user = current_user()
+    return jsonify([experience_dict(item) for item in _experience(user["_id"])])
+
+
+def _experience_values(data):
+    institution = clean_str(
+        data.get("institution") or data.get("organization"),
+        "Institution / organisation",
+        required=True,
+        max_length=200,
     )
-    q_dict = qualification.to_dict()
+    designation = clean_str(
+        data.get("designation"), "Designation", required=True, max_length=120
+    )
+    employment_type = clean_str(
+        data.get("employmentType", data.get("employment_type")),
+        "Employment type",
+        max_length=80,
+    )
+    start = parse_date(
+        data.get("startDate", data.get("start_date", data.get("from_date"))),
+        "Start date",
+        required=True,
+    )
+    is_current = bool(data.get("isCurrent", data.get("is_current", False)))
+    end = None if is_current else parse_date(
+        data.get("endDate", data.get("end_date", data.get("to_date"))), "End date"
+    )
+    if end and end < start:
+        raise ValidationError("End date cannot be earlier than the start date.")
+    return {
+        "organization": institution,
+        "designation": designation,
+        "employment_type": employment_type or "Full-Time Regular",
+        "experience_type": employment_type or "Full-Time Regular",
+        "from_date": date_to_bson(start),
+        "to_date": date_to_bson(end),
+        "is_current": is_current,
+        "description": clean_str(
+            data.get("totalExperience", data.get("description")),
+            "Total experience",
+            max_length=500,
+        ),
+    }
+
+
+@faculty_bp.post("/experience")
+@jwt_required()
+@role_required("faculty")
+def add_experience():
+    user = current_user()
+    db = get_db()
+    profile = _own_profile(user)
+    now = now_utc()
+    doc = {
+        **_experience_values(json_body()),
+        "user_id": user["_id"],
+        "faculty_profile_id": profile["_id"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.teaching_experience.insert_one(doc).inserted_id
+    write_audit(user, "EXPERIENCE_ADDED", doc.get("organization"))
+    return success(experience_dict(doc), "Experience added successfully.", 201)
+
+
+def _owned_experience(record_id, user):
+    try:
+        record = get_db().teaching_experience.find_one(
+            {"_id": ObjectId(str(record_id)), "user_id": user["_id"]}
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid experience id.") from exc
+    if not record:
+        raise NotFoundError("Experience record not found.")
+    return record
+
+
+@faculty_bp.put("/experience/<record_id>")
+@jwt_required()
+@role_required("faculty")
+def update_experience(record_id):
+    user = current_user()
+    record = _owned_experience(record_id, user)
+    db = get_db()
+    values = _experience_values(json_body())
+    values["updated_at"] = now_utc()
+    db.teaching_experience.update_one({"_id": record["_id"]}, {"$set": values})
+    write_audit(user, "EXPERIENCE_UPDATED", values.get("organization"))
+    return success(
+        experience_dict(db.teaching_experience.find_one({"_id": record["_id"]})),
+        "Experience updated successfully.",
+    )
+
+
+@faculty_bp.delete("/experience/<record_id>")
+@jwt_required()
+@role_required("faculty")
+def delete_experience(record_id):
+    user = current_user()
+    record = _owned_experience(record_id, user)
+    get_db().teaching_experience.delete_one({"_id": record["_id"]})
+    write_audit(user, "EXPERIENCE_DELETED", record.get("organization"))
+    return success(message="Experience deleted successfully.")
+
+
+# -------------------------------------------------------------------- dashboard
+@faculty_bp.get("/dashboard/summary")
+@jwt_required()
+@role_required("faculty")
+def dashboard_summary():
+    user = current_user()
+    profile = _own_profile(user)
+    db = get_db()
+    qualifications = _qualifications(user["_id"])
+    experience = _experience(user["_id"])
+    year = resolve_year(None, db)
+
+    query = {"faculty_id": user["_id"]}
+    if year:
+        query["academic_year_id"] = year["_id"]
+    activities = list(
+        db.activities.find(query).sort([("updated_at", -1), ("created_at", -1)])
+    )
+    counts = {"Draft": 0, "Pending": 0, "Approved": 0, "Rejected": 0}
+    for activity in activities:
+        status = activity.get("status", "Draft")
+        counts[status] = counts.get(status, 0) + 1
+
+    score = dashboard_score(user["_id"], year["_id"] if year else None, db)
+    payload = profile_dict(
+        profile,
+        user,
+        department=lookup_department(user.get("department_id")),
+        qualifications=qualifications,
+        experience=experience,
+    )
     return jsonify(
         {
-            "success": True,
-            "message": "Qualification added successfully.",
-            "qualification": q_dict,
-            "data": q_dict,
+            "profile": payload["personalInfo"],
+            "completionPercentage": _completion_percentage(
+                profile, qualifications, experience, len(activities)
+            ),
+            "stats": {
+                "totalSubmitted": counts.get("Pending", 0)
+                + counts.get("Approved", 0)
+                + counts.get("Rejected", 0),
+                "totalActivities": len(activities),
+                "approved": counts.get("Approved", 0),
+                "pending": counts.get("Pending", 0),
+                "rejected": counts.get("Rejected", 0),
+                "draft": counts.get("Draft", 0),
+            },
+            "apiScore": score,
+            "recentActivities": [activity_dict(item, db) for item in activities[:5]],
         }
-    ), 201
-
-
-@faculty_bp.put("/qualifications/<int:qualification_id>")
-@role_required("faculty")
-def update_qualification(qualification_id):
-    user = get_current_authenticated_user()
-    if not user.faculty_profile:
-        return jsonify({"success": False, "message": "Profile not found."}), 404
-    qualification = Qualification.query.filter_by(
-        id=qualification_id, faculty_profile_id=user.faculty_profile.id
-    ).first()
-    if not qualification:
-        return jsonify({"success": False, "message": "Qualification not found."}), 404
-
-    data = request.get_json(silent=True) or {}
-    for field in ("degree", "specialization", "institution", "percentage_or_cgpa"):
-        if field in data:
-            setattr(qualification, field, data[field])
-    if "percentageOrCgpa" in data:
-        qualification.percentage_or_cgpa = data["percentageOrCgpa"]
-    if "board_university" in data:
-        qualification.board_university = data["board_university"]
-    elif "university" in data:
-        qualification.board_university = data["university"]
-    year_val = data.get("year_of_passing") or data.get("yearOfPassing")
-    if year_val is not None:
-        try:
-            year = int(year_val)
-        except (TypeError, ValueError):
-            return jsonify({"success": False, "message": "Invalid year_of_passing."}), 400
-        if not 1900 <= year <= date.today().year + 1:
-            return jsonify({"success": False, "message": "Invalid year_of_passing."}), 400
-        qualification.year_of_passing = year
-    db.session.commit()
-    q_dict = qualification.to_dict()
-    return jsonify(
-        {
-            "success": True,
-            "message": "Qualification updated.",
-            "qualification": q_dict,
-            "data": q_dict,
-        }
-    ), 200
-
-
-@faculty_bp.delete("/qualifications/<int:qualification_id>")
-@role_required("faculty")
-def delete_qualification(qualification_id):
-    user = get_current_authenticated_user()
-    if not user.faculty_profile:
-        return jsonify({"success": False, "message": "Profile not found."}), 404
-    qualification = Qualification.query.filter_by(
-        id=qualification_id, faculty_profile_id=user.faculty_profile.id
-    ).first()
-    if not qualification:
-        return jsonify({"success": False, "message": "Qualification not found."}), 404
-    db.session.delete(qualification)
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="QUALIFICATION_DELETED",
-        target_entity="Qualification",
-        target_id=qualification_id,
     )
-    return jsonify({"success": True, "message": "Qualification deleted."}), 200
-
-
-@faculty_bp.route("/experience", methods=["GET", "POST"])
-@role_required("faculty")
-def manage_experience():
-    user = get_current_authenticated_user()
-    profile = user.faculty_profile
-    if not profile:
-        return jsonify(
-            {
-                "success": False,
-                "message": "Create a faculty profile before managing experience.",
-            }
-        ), 400
-
-    if request.method == "GET":
-        query = WorkExperience.query.filter_by(faculty_profile_id=profile.id)
-        exp_type = request.args.get("experience_type") or request.args.get("type")
-        if exp_type:
-            query = query.filter_by(experience_type=str(exp_type).strip().lower())
-        experiences = query.order_by(WorkExperience.from_date.desc()).all()
-        exp_list = [item.to_dict() for item in experiences]
-        return jsonify(
-            {
-                "success": True,
-                "count": len(experiences),
-                "experiences": exp_list,
-                "data": exp_list,
-            }
-        ), 200
-
-    data = request.get_json(silent=True) or {}
-    org = _clean_required_text(data.get("organization") or data.get("institution"))
-    desig = _clean_required_text(data.get("designation"))
-    raw_type = str(data.get("experience_type") or data.get("employmentType") or "teaching").strip().lower()
-    if "teach" in raw_type or "full" in raw_type or "adjunct" in raw_type:
-        exp_type = "teaching"
-    elif "res" in raw_type or "postdoc" in raw_type:
-        exp_type = "research"
-    elif "ind" in raw_type:
-        exp_type = "industry"
-    elif "prev" in raw_type:
-        exp_type = "previous"
-    else:
-        exp_type = raw_type if raw_type in {"teaching", "research", "industry", "previous"} else "teaching"
-
-    raw_from = data.get("from_date") or data.get("startDate")
-    if not (org and desig and raw_from):
-        return jsonify(
-            {"success": False, "message": "organization, designation, and from_date are required."}
-        ), 400
-
-    from_date, error = parse_date(raw_from, "from_date")
-    if error:
-        return jsonify({"success": False, "message": error}), 400
-
-    raw_to = data.get("to_date") or data.get("endDate")
-    to_date = None
-    if raw_to:
-        to_date, error = parse_date(raw_to, "to_date")
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-    if to_date and from_date > to_date:
-        return jsonify(
-            {"success": False, "message": "from_date must be before to_date."}
-        ), 400
-
-    is_current = parse_bool(data.get("is_current") if data.get("is_current") is not None else data.get("isCurrent"), False)
-    if is_current:
-        to_date = None
-
-    experience = WorkExperience(
-        faculty_profile_id=profile.id,
-        organization=org,
-        designation=desig,
-        experience_type=exp_type,
-        from_date=from_date,
-        to_date=to_date,
-        is_current=is_current,
-        description=data.get("description") or data.get("totalExperience"),
-    )
-    db.session.add(experience)
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="EXPERIENCE_ADDED",
-        target_entity="WorkExperience",
-        target_id=experience.id,
-        details=f"Added experience at {experience.organization}.",
-    )
-    e_dict = experience.to_dict()
-    return jsonify(
-        {
-            "success": True,
-            "message": "Work experience added successfully.",
-            "experience": e_dict,
-            "data": e_dict,
-        }
-    ), 201
-
-
-@faculty_bp.put("/experience/<int:experience_id>")
-@role_required("faculty")
-def update_experience(experience_id):
-    user = get_current_authenticated_user()
-    if not user.faculty_profile:
-        return jsonify({"success": False, "message": "Profile not found."}), 404
-    experience = WorkExperience.query.filter_by(
-        id=experience_id, faculty_profile_id=user.faculty_profile.id
-    ).first()
-    if not experience:
-        return jsonify({"success": False, "message": "Work experience not found."}), 404
-
-    data = request.get_json(silent=True) or {}
-    for field in ("designation", "description"):
-        if field in data:
-            setattr(experience, field, data[field])
-    if "organization" in data:
-        experience.organization = data["organization"]
-    elif "institution" in data:
-        experience.organization = data["institution"]
-    if "totalExperience" in data and "description" not in data:
-        experience.description = data["totalExperience"]
-
-    if "experience_type" in data or "employmentType" in data:
-        raw_val = str(data.get("experience_type") or data.get("employmentType")).strip().lower()
-        if "teach" in raw_val or "full" in raw_val:
-            experience.experience_type = "teaching"
-        elif "res" in raw_val:
-            experience.experience_type = "research"
-        elif "ind" in raw_val:
-            experience.experience_type = "industry"
-        elif "prev" in raw_val:
-            experience.experience_type = "previous"
-        elif raw_val in {"teaching", "research", "industry", "previous"}:
-            experience.experience_type = raw_val
-
-    raw_from = data.get("from_date") or data.get("startDate")
-    if raw_from:
-        parsed, error = parse_date(raw_from, "from_date")
-        if error:
-            return jsonify({"success": False, "message": error}), 400
-        experience.from_date = parsed
-
-    raw_to = data.get("to_date") or data.get("endDate")
-    if raw_to is not None:
-        if raw_to == "":
-            experience.to_date = None
-        else:
-            parsed, error = parse_date(raw_to, "to_date")
-            if error:
-                return jsonify({"success": False, "message": error}), 400
-            experience.to_date = parsed
-
-    if "is_current" in data or "isCurrent" in data:
-        cur_val = data.get("is_current") if "is_current" in data else data.get("isCurrent")
-        experience.is_current = parse_bool(cur_val, False)
-        if experience.is_current:
-            experience.to_date = None
-
-    if experience.to_date and experience.from_date > experience.to_date:
-        return jsonify(
-            {"success": False, "message": "from_date must be before to_date."}
-        ), 400
-    db.session.commit()
-    e_dict = experience.to_dict()
-    return jsonify(
-        {
-            "success": True,
-            "message": "Work experience updated.",
-            "experience": e_dict,
-            "data": e_dict,
-        }
-    ), 200
-
-
-@faculty_bp.delete("/experience/<int:experience_id>")
-@role_required("faculty")
-def delete_experience(experience_id):
-    user = get_current_authenticated_user()
-    if not user.faculty_profile:
-        return jsonify({"success": False, "message": "Profile not found."}), 404
-    experience = WorkExperience.query.filter_by(
-        id=experience_id, faculty_profile_id=user.faculty_profile.id
-    ).first()
-    if not experience:
-        return jsonify({"success": False, "message": "Work experience not found."}), 404
-    db.session.delete(experience)
-    db.session.commit()
-    AuditService.log_action(
-        user_id=user.id,
-        action="EXPERIENCE_DELETED",
-        target_entity="WorkExperience",
-        target_id=experience_id,
-    )
-    return jsonify({"success": True, "message": "Work experience deleted."}), 200

@@ -1,9 +1,14 @@
 # API Contract — Faculty Profile Builder
 
-This document defines the HTTP contract that the React frontend expects from the
-Flask REST backend. **No backend code is included in this repository.** The
-contract below is the integration boundary: implement these routes, payloads and
-status codes in Flask and the frontend will work without changes.
+This document defines the HTTP contract between the React frontend and the
+bundled Flask REST backend in `backend/`. The backend uses MongoDB and returns
+BSON ObjectIds as JSON strings. The contract below is the integration boundary:
+the frontend calls these routes through `src/api/`, and the backend enforces the
+same status codes, payloads and error format.
+
+For the UGC 2018 Academic/Research Score rules, versioning, caps and
+verification model, see
+[`UGC_API_CALCULATION_METHODOLOGY.md`](UGC_API_CALCULATION_METHODOLOGY.md).
 
 All network access is centralised in `src/api/`:
 
@@ -14,7 +19,7 @@ All network access is centralised in `src/api/`:
 | `facultyApi.js` | Faculty profile, qualifications, experience, dashboard summary |
 | `activityApi.js` | Category I/II/III activity CRUD and submission |
 | `documentApi.js` | Supporting document vault |
-| `scoreApi.js` | Read-only API score retrieval |
+| `scoreApi.js` | Read-only score retrieval and category breakdown |
 | `hodApi.js` | Department summary, faculty, verification, department reports |
 | `adminApi.js` | Users, departments, academic years, scoring rules, categories, audit, settings |
 | `reportApi.js` | Faculty and institution report preview / PDF download |
@@ -50,8 +55,9 @@ configured value. If the variable is omitted the client falls back to `/api`
   `Blob`; `Content-Type` should be the real file type (`application/pdf`, etc.).
 - Timestamps are ISO 8601 (`2026-11-12T10:15:00Z`). Calendar dates are
   `YYYY-MM-DD`. Academic years are `YYYY-YYYY` (for example `2026-2027`).
-- IDs are integers serialised as JSON numbers. The frontend tolerates string
-  IDs in route parameters but expects numeric IDs in responses.
+- IDs are MongoDB ObjectIds serialised as 24-character hexadecimal strings
+  (for example `"66f1c2a4e8b34d0012ab34cd"`). The frontend tolerates string IDs
+  in route parameters and responses.
 
 ### Authentication
 
@@ -112,13 +118,13 @@ displayed exactly as returned.
 
 ### CORS (development)
 
-The Vite dev server runs on `http://localhost:5173` (or the port chosen by
-`npm run dev`). The Flask API on port 5000 must allow that origin, the
-`Authorization` and `Content-Type` headers, and the methods
+The Vite dev server runs on `http://localhost:3000` (see `vite.config.js`). The
+Flask API on port 5000 must allow that origin, the `Authorization` and
+`Content-Type` headers, and the methods
 `GET, POST, PUT, PATCH, DELETE, OPTIONS`. Example:
 
 ```python
-CORS(app, resources={r"/api/*": {"origins": ["http://localhost:5173"]}},
+CORS(app, resources={r"/api/*": {"origins": ["http://localhost:3000"]}},
      allow_headers=["Authorization", "Content-Type"],
      methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 ```
@@ -146,7 +152,7 @@ Response `200`:
 {
   "token": "<opaque bearer token>",
   "user": {
-    "id": 1,
+    "id": "66f1c2a4e8b34d0012ab34cd",
     "name": "Dr. Ramesh Sharma",
     "employeeId": "FAC101",
     "email": "faculty@college.edu",
@@ -360,7 +366,7 @@ activities through `/hod/*` instead.
 
 ```json
 {
-  "id": 101,
+  "id": "66f1c2a4e8b34d0012ab34aa",
   "facultyId": 1,
   "facultyName": "Dr. Ramesh Sharma",
   "employeeId": "FAC101",
@@ -375,7 +381,7 @@ activities through `/hod/*` instead.
   "status": "Approved",
   "details": "16 weeks of lecture delivery, 4 contact hours/week...",
   "remarks": "",
-  "documentId": 1,
+  "documentId": "66f1c2a4e8b34d0012ab34cd",
   "documentName": "CS701_Attendance_Syllabus.pdf",
   "verifiedBy": "Dr. Sunita Deshmukh",
   "verifiedAt": "2026-11-06T09:30:00Z"
@@ -397,8 +403,16 @@ Category II (`cat2`): `role`, `organizingBody`, `durationDays`, `activityDate`,
 `details`, `documentName`.
 
 Category III (`cat3`): `journalOrPublisher`, `issnOrIsbn`, `indexing`,
-`impactFactor`, `grantAmount`, `authorshipRole`, `activityDate`, `details`,
-`documentName`.
+`impactFactor`, `grantAmount`, `authorshipRole`, `authorCount`, `activityDate`,
+`details`, `documentName`. Optional UGC 2018 classification fields are
+`publicationType` (journal/book/chapter/translation), `patentScope`
+(`International` / `National`), `projectAmount`, `projectStatus`
+(`Ongoing` / `Completed`), `projectRole`, `guidanceDegree`, `guidanceStatus`,
+`supervisionRole`, `conferenceLevel`, `conferenceRole`, `awardLevel`, and an
+explicit `scoringItem` rule code. They are stored in `additional_data` and
+surfaced at the top level of the activity object. See
+[`UGC_API_CALCULATION_METHODOLOGY.md`](UGC_API_CALCULATION_METHODOLOGY.md) for
+how each field maps to a verified Table 2 row.
 
 The backend should ignore unknown fields rather than reject them.
 
@@ -454,7 +468,7 @@ Document metadata:
 
 ```json
 {
-  "id": 1,
+  "id": "66f1c2a4e8b34d0012ab34cd",
   "title": "Ph.D. Degree Certificate",
   "category": "Educational Qualification",
   "fileName": "PhD_Degree_Certificate_IITB.pdf",
@@ -474,14 +488,27 @@ validate MIME type and size.
 
 ---
 
-## 6. API scores (read-only)
+## 6. UGC Academic/Research Score
 
-| Method | Path | Query | Response |
+The backend implements the UGC 2018 Academic/Research Score (Appendix II,
+Table 2). The legacy 2010 API/PBAS three-category formula is not used. Scores
+are calculated and persisted only by the backend; the frontend displays them.
+
+| Method | Path | Query / body | Response |
 | --- | --- | --- | --- |
-| `GET` | `/scores` | `academicYear` (optional) | Score object |
-| `GET` | `/scores/category/{key}` | `academicYear` (optional) | Category score object |
+| `GET` | `/scores` | `academicYear` (optional) | Latest official score, or a provisional preview |
+| `GET` | `/scores/category/{key}` | `academicYear` (optional) | One category score object |
+| `POST` | `/scores/calculate` | `{ calculationType, academicYear, facultyId? }` | `{ success, message, data: score }` |
+| `GET` | `/scores/history` | `academicYear`, `facultyId` (HOD/admin) | Array of calculation summaries |
+| `GET` | `/scores/history/{id}` | — | Persisted calculation document |
 
 `key` is `cat1`, `cat2` or `cat3`.
+
+`calculationType` is `VERIFIED_ONLY` (official; only HOD-approved activities,
+and by default only activities whose linked evidence is verified) or
+`ALL_ACTIVITIES` (provisional preview that may include pending/draft items).
+Faculty may calculate their own score. HODs may calculate for faculty in their
+department; administrators may calculate for any faculty member.
 
 Score object:
 
@@ -490,12 +517,24 @@ Score object:
   "academicYear": "2026-2027",
   "calculationDate": "2026-11-10",
   "verificationStatus": "Provisional",
+  "frameworkId": "ugc-2018-ars",
+  "frameworkName": "UGC 2018 Academic/Research Score",
+  "ruleVersion": "UGC-2018-ARS-v1.0",
+  "profileId": "institutional-review",
   "overallScore": {
     "totalClaimed": 245,
     "totalApproved": 185,
     "applicableCap": 230,
     "finalAccepted": 185
   },
+  "eligibility": { "status": "advisory", "checks": [], "notes": [] },
+  "researchPaperCount": 4,
+  "categoriesWithScore": 3,
+  "combinedCapApplied": false,
+  "warnings": [],
+  "missingInformation": [],
+  "scoringNotes": [],
+  "sourceReference": "UGC Regulations 2018, Appendix II, Table 2",
   "categories": [
     {
       "key": "cat1",
@@ -515,9 +554,20 @@ Score object:
 }
 ```
 
-If no score exists for the year, return `404`. The frontend renders an empty
-state for `404` and an error banner for other failures. It must never compute or
-adjust these numbers.
+If no activity and no persisted calculation exists for the year, return `404`.
+The frontend renders an empty state for `404` and an error banner for other
+failures. It must never compute or adjust these numbers.
+
+Each category breakdown item includes `item`, `claimed`, `approved`, `rule`,
+`source`, `status` and `warnings`. `rule` is the verified UGC rule code such as
+`UGC2018-1-RP`; `source` is the Table 2 reference. Official calculations are
+versioned and retained in `GET /scores/history`; recomputing an official score
+marks the previous official record `SUPERSEDED`.
+
+See
+[`UGC_API_CALCULATION_METHODOLOGY.md`](UGC_API_CALCULATION_METHODOLOGY.md) for
+the complete rule catalogue, author/project/guidance shares, the 30% combined
+cap, eligibility profiles and amendment review.
 
 ---
 
@@ -539,7 +589,7 @@ Cross-department access returns `403`; unknown records return `404`.
   "recentSubmissions": [ /* up to 6 activity objects */ ],
   "facultyScoreOverview": [
     {
-      "id": 1,
+      "id": "66f1c2a4e8b34d0012ab34cd",
       "name": "Dr. Ramesh Sharma",
       "employeeId": "FAC101",
       "submitted": 5,
@@ -560,7 +610,7 @@ Array of department faculty:
 
 ```json
 {
-  "id": 1,
+  "id": "66f1c2a4e8b34d0012ab34cd",
   "name": "Dr. Ramesh Sharma",
   "employeeId": "FAC101",
   "designation": "Associate Professor",
@@ -646,7 +696,7 @@ All routes require `role = admin`.
   "pendingApprovals": 2,
   "activeAcademicYear": "2026-2027",
   "systemActivitySummary": [
-    { "id": 1, "action": "User Created", "target": "Dr. Vivek Kulkarni (FAC103)", "time": "2026-11-12T09:12:00Z" }
+    { "id": "66f1c2a4e8b34d0012ab34cd", "action": "User Created", "target": "Dr. Vivek Kulkarni (FAC103)", "time": "2026-11-12T09:12:00Z" }
   ]
 }
 ```
@@ -728,12 +778,12 @@ one year should be `Active`.
 
 ```json
 {
-  "id": 1,
+  "id": "66f1c2a4e8b34d0012ab34cd",
   "category": "Category I",
   "subCategory": "Direct Teaching / Lectures",
   "maxScore": 60,
   "scorePerUnit": "1 score per 10 teaching hours",
-  "ruleVersion": "UGC-CAS-2018-v2"
+  "ruleVersion": "UGC-2018-ARS-v1.0"
 }
 ```
 
@@ -765,7 +815,7 @@ recalculate existing scores.
 `GET /admin/audit-logs` → array:
 
 ```json
-{ "id": 1, "actor": "Admin Officer", "action": "User Created", "target": "Dr. Vivek Kulkarni (FAC103)", "ipAddress": "10.0.4.18", "timestamp": "2026-11-12T09:12:00Z" }
+{ "id": "66f1c2a4e8b34d0012ab34cd", "actor": "Admin Officer", "action": "User Created", "target": "Dr. Vivek Kulkarni (FAC103)", "ipAddress": "10.0.4.18", "timestamp": "2026-11-12T09:12:00Z" }
 ```
 
 Read-only. The backend records entries for administrative and verification
@@ -786,7 +836,9 @@ actions.
   "requireHodRemarksOnRejection": true,
   "maxUploadSizeMb": 10,
   "allowedFileTypes": ["pdf", "jpg", "jpeg", "png"],
-  "scoringRuleVersion": "UGC-CAS-2018-v2"
+  "scoringRuleVersion": "UGC-2018-ARS-v1.0",
+  "activeFrameworkId": "ugc-2018-ars",
+  "frameworkName": "UGC 2018 Academic/Research Score"
 }
 ```
 
@@ -858,7 +910,7 @@ Scoped to the authenticated user.
 
 ```json
 {
-  "id": 1,
+  "id": "66f1c2a4e8b34d0012ab34cd",
   "title": "Activity Approved",
   "message": "Your Category I activity was approved by the HOD.",
   "timestamp": "2026-11-12T10:15:00Z",
@@ -926,6 +978,9 @@ hardcoded in the UI.
 | GET | `/documents/{id}/download` | faculty |
 | GET | `/scores` | faculty |
 | GET | `/scores/category/{key}` | faculty |
+| POST | `/scores/calculate` | any authenticated (role-scoped target) |
+| GET | `/scores/history` | any authenticated (role-scoped) |
+| GET | `/scores/history/{id}` | any authenticated (role-scoped) |
 | GET | `/hod/summary` | hod |
 | GET | `/hod/faculty` | hod |
 | GET | `/hod/faculty/{id}` | hod |
