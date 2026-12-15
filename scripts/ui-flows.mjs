@@ -125,6 +125,23 @@ const run = async () => {
       );
       if (!approved) failures.push('hod: approval success message not shown');
       else console.log('PASS hod approve activity');
+
+      await page.goto(`${BASE}/hod/documents`, { waitUntil: 'domcontentloaded' });
+      await sleep(1000);
+      await clickByText(page, 'button', 'Review');
+      await page.waitForSelector('#document-verification-remarks', { visible: true });
+      await page.type('#document-verification-remarks', 'Evidence verified during automated smoke test.');
+      await clickByText(page, 'button', 'Verify document');
+      await sleep(400);
+      await clickByText(page, 'button', 'Confirm verification');
+      await sleep(1200);
+      const documentVerified = await page.evaluate(() =>
+        [...document.querySelectorAll('.alert-box-success')].some((node) =>
+          /verified/i.test(node.textContent)
+        )
+      );
+      if (!documentVerified) failures.push('hod: document verification success message not shown');
+      else console.log('PASS hod verify document');
     } catch (error) {
       failures.push(`hod flow: ${error.message}`);
     }
@@ -162,6 +179,23 @@ const run = async () => {
       );
       if (!created) failures.push('admin: new user did not appear in the table');
       else console.log('PASS admin create user');
+
+      await page.goto(`${BASE}/admin/documents`, { waitUntil: 'domcontentloaded' });
+      await sleep(1000);
+      await clickByText(page, 'button', 'Review');
+      await page.waitForSelector('#document-verification-remarks', { visible: true });
+      await page.type('#document-verification-remarks', 'Verified by administrator during automated smoke test.');
+      await clickByText(page, 'button', 'Verify document');
+      await sleep(400);
+      await clickByText(page, 'button', 'Confirm verification');
+      await sleep(1200);
+      const documentVerified = await page.evaluate(() =>
+        [...document.querySelectorAll('.alert-box-success')].some((node) =>
+          /verified/i.test(node.textContent)
+        )
+      );
+      if (!documentVerified) failures.push('admin: document verification success message not shown');
+      else console.log('PASS admin verify document');
     } catch (error) {
       failures.push(`admin flow: ${error.message}`);
     }

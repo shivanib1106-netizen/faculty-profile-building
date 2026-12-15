@@ -1,5 +1,7 @@
 import os
 
+import click
+
 from app import create_app
 from seed import seed_database
 
@@ -7,9 +9,16 @@ app = create_app(os.getenv("FLASK_ENV", "development"))
 
 
 @app.cli.command("seed-db")
-def seed_db_command():
-    """Create baseline reference data, UGC rules and demo accounts in MongoDB."""
-    seed_database()
+@click.option(
+    "--demo/--no-demo",
+    default=None,
+    help="Seed demo accounts. Defaults to AUTO_SEED (false in production).",
+)
+def seed_db_command(demo):
+    """Create baseline reference data; demo accounts only where enabled."""
+    if demo is None:
+        demo = bool(app.config.get("AUTO_SEED"))
+    seed_database(app=app, demo=demo)
     print("Seed complete.")
 
 

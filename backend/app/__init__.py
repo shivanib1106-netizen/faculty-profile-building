@@ -17,11 +17,29 @@ from app.extensions import cors, jwt
 def create_app(config_name=None):
     if config_name is None:
         config_name = os.getenv("FLASK_ENV", "development")
+    config_name = str(config_name).strip().lower()
 
     app = Flask(__name__)
     config_class = config_by_name.get(config_name, config_by_name["default"])
     app.config.from_object(config_class)
     app.json.sort_keys = False
+
+    if config_name == "production":
+        insecure_defaults = {
+            "change-this-development-secret-key",
+            "change-this-development-jwt-secret-key",
+        }
+
+        def _weak_secret(value):
+            return not value or value in insecure_defaults or len(str(value)) < 16
+
+        if _weak_secret(app.config["SECRET_KEY"]) or _weak_secret(
+            app.config["JWT_SECRET_KEY"]
+        ):
+            raise RuntimeError(
+                "Production requires SECRET_KEY and JWT_SECRET_KEY to be set to "
+                "long random values (at least 16 characters)."
+            )
 
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
@@ -30,9 +48,17 @@ def create_app(config_name=None):
     init_mongo(app)
 
     jwt.init_app(app)
-    origins = app.config.get("CORS_ORIGINS") or ["*"]
-    if isinstance(origins, str):
+    origins = app.config.get("CORS_ORIGINS")
+    if origins is None:
+        origins = ["*"]
+    elif isinstance(origins, str):
         origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
+    if not origins:
+        # Fail closed in production: no cross-origin browser access until the
+        # trusted frontend origin(s) are listed in CORS_ORIGINS.
+        app.logger.warning(
+            "CORS_ORIGINS is empty; cross-origin browser requests will be blocked."
+        )
     cors.init_app(
         app,
         resources={r"/api/*": {"origins": origins}},
@@ -152,12 +178,17 @@ def create_app(config_name=None):
         return response
 
     # ----------------------------------------------------------- blueprints
+    from app.cli import register_cli
+
+    register_cli(app)
+
     from app.routes import (
         activities_bp,
         admin_bp,
         auth_bp,
         documents_bp,
         faculty_bp,
+        health_bp,
         hod_bp,
         notifications_bp,
         reference_bp,
@@ -166,6 +197,7 @@ def create_app(config_name=None):
     )
 
     app.register_blueprint(auth_bp)
+    app.register_blueprint(health_bp)
     app.register_blueprint(faculty_bp)
     app.register_blueprint(activities_bp)
     app.register_blueprint(documents_bp)
@@ -188,20 +220,6 @@ def create_app(config_name=None):
                 "documentation": "/api/docs",
             }
         ), 200
-
-    @app.get("/health")
-    def health_check():
-        try:
-            app.extensions["mongo_client"].admin.command("ping")
-            return jsonify(
-                {
-                    "status": "healthy",
-                    "database": "mongodb",
-                    "database_name": app.config["MONGODB_DB"],
-                }
-            ), 200
-        except Exception:  # noqa: BLE001
-            return jsonify({"status": "unhealthy", "database": "disconnected"}), 503
 
     @app.get("/api/docs")
     def api_documentation():

@@ -5,7 +5,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from app.db import get_db
-from app.errors import NotFoundError, ValidationError
+from app.errors import ForbiddenError, NotFoundError, ValidationError
 from app.services.activity_service import resolve_year
 from app.services.calculation_service import (
     calculate_for_faculty,
@@ -90,6 +90,14 @@ def calculate_score():
         if user.get("role") == "hod" and faculty.get("department_id") != user.get("department_id"):
             raise ValidationError("Faculty member is outside your department.")
 
+    profile_id = data.get("profileId") or data.get("profile_id")
+    if profile_id and user.get("role") != "admin":
+        raise ValidationError("Only administrators can calculate with a specific eligibility profile.")
+    if profile_id:
+        from app.utils.helpers import clean_str
+
+        profile_id = clean_str(profile_id, "Eligibility profile", max_length=80)
+
     year = resolve_year(
         data.get("academicYear") or data.get("academicYearId"), get_db(), required=True
     )
@@ -99,6 +107,7 @@ def calculate_score():
         calculation_type=calculation_type,
         user_id=user["_id"],
         save_history=True,
+        profile_id=profile_id,
     )
     score = frontend_score_object(result, year.get("year_label"))
     score["calculationHistoryId"] = result.get("calculation_history_id")
@@ -115,7 +124,16 @@ def calculation_history():
         if requested:
             from bson import ObjectId
 
-            faculty_id = ObjectId(requested)
+            try:
+                faculty_id = ObjectId(str(requested))
+            except Exception as exc:  # noqa: BLE001
+                raise ValidationError("Invalid faculty id.") from exc
+            if user.get("role") == "hod":
+                faculty = get_db().users.find_one({"_id": faculty_id})
+                if not faculty or faculty.get("department_id") != user.get("department_id"):
+                    raise ForbiddenError(
+                        "This faculty member belongs to another department."
+                    )
     records = list_history(faculty_id, request.args.get("academicYear"))
     payload = []
     for record in records:

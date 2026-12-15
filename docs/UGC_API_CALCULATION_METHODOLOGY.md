@@ -289,6 +289,15 @@ The default profile is `institutional-review`. For
 score threshold for that clause; the application therefore returns an advisory
 status rather than inventing one. Institutional criteria still govern.
 
+Administrators select the institution's active advisory profile in system
+settings (`activeProfileId`, stored as `system_settings.active_profile_id`).
+Every calculation uses that profile unless an administrator supplies a
+`profileId` override in the calculation request. Faculty and HODs cannot choose
+a profile; the selected profile is reported as `profileId` on the score object.
+The settings payload exposes the available choices and their verification
+status so an unverified or advisory profile is visible rather than presented as
+a regulation threshold.
+
 Eligibility is advisory. It does not block a faculty member from saving or
 submitting activities.
 
@@ -305,9 +314,14 @@ submitting activities.
   `verification_status` `Pending`, `Verified` or `Rejected`.
 - Downloads are authenticated: owners, the department HOD and administrators.
 - An activity can link to a document with `documentId`; the upload route also
-  links a document to an activity with `activityId`.
+  links a document to an activity with the optional `activityId` upload field.
 - HOD approval and document verification are separate states. An official score
   requires HOD approval and, by default, verified evidence.
+- HODs verify evidence through `GET /api/hod/documents` and
+  `PUT /api/hod/documents/{id}/verify`, which are limited to their own
+  department. Administrators use the equivalent `/api/admin/documents` routes
+  across all departments. Rejection requires remarks, and both paths notify the
+  owner and write an audit log entry.
 
 ---
 
@@ -322,6 +336,10 @@ submitting activities.
 | `GET` | `/api/scores/history/{id}` | Full persisted breakdown |
 | `GET` | `/api/admin/scoring-rules` | Verified rule catalogue |
 | `PUT` | `/api/admin/scoring-rules/{id}` | Institutional per-activity cap/version overrides |
+| `GET` | `/api/hod/documents` | Department evidence queue |
+| `PUT` | `/api/hod/documents/{id}/verify` | Verify/reject department evidence |
+| `GET` | `/api/admin/documents` | Institution-wide evidence queue |
+| `PUT` | `/api/admin/documents/{id}/verify` | Verify/reject any evidence |
 | `GET` | `/api/reports/preview` | Faculty report preview |
 | `GET` | `/api/reports/download` | Faculty PDF report |
 | `GET` | `/api/hod/reports`, `/api/hod/reports/download` | Department report |
@@ -333,9 +351,14 @@ Calculation request:
 {
   "calculationType": "VERIFIED_ONLY",
   "academicYear": "2026-2027",
-  "facultyId": "optional for HOD/admin"
+  "facultyId": "optional for HOD/admin",
+  "profileId": "optional admin-only eligibility profile override"
 }
 ```
+
+`facultyId` is role-scoped: an HOD may only target faculty in their department.
+`profileId` is accepted from administrators only and overrides the institution's
+active advisory profile for that calculation.
 
 Every calculation response includes `frameworkId`, `ruleVersion`,
 `profileId`, totals, category breakdowns, eligibility, warnings and

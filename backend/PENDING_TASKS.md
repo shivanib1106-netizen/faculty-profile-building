@@ -17,7 +17,7 @@ retired because that stack was replaced during the MongoDB migration.
 - **Scoring engine**: Deterministic UGC 2018 Academic/Research Score engine
   (`app/services/ugc_rules.py`, `app/services/ugc_calculator.py`).
 - **Reporting**: ReportLab server-side PDF generation.
-- **Testing**: Pytest suite (65 tests) covering authentication, profiles,
+- **Testing**: Pytest suite (77 tests) covering authentication, profiles,
   activities, documents, scores, HOD/admin flows and security.
 
 ---
@@ -38,6 +38,7 @@ retired because that stack was replaced during the MongoDB migration.
 | 10 | Rebuild the Pytest suite and verify all tests pass. | Complete |
 | 11 | Update `README.md`, `backend/README.md`, `PHASES.md`, the API contract and the UGC methodology. | Complete |
 | 12 | Verify the app end to end (login, profile, activity, upload, score, PDF). | Complete |
+| 13 | Add public liveness/readiness endpoints and pre-deployment UptimeRobot, health-check and deployment documentation. | Complete |
 
 The active documentation lives in:
 
@@ -46,3 +47,8 @@ The active documentation lives in:
 - [`docs/API_CONTRACT.md`](../docs/API_CONTRACT.md) — request/response contract.
 - [`docs/UGC_API_CALCULATION_METHODOLOGY.md`](../docs/UGC_API_CALCULATION_METHODOLOGY.md)
   — scoring methodology and rule provenance.
+- [`HEALTH_CHECK_DOCUMENTATION.md`](../HEALTH_CHECK_DOCUMENTATION.md) — health
+  endpoint contract, local tests and production behavior.
+- [`UPTIMEROBOT_SETUP.md`](../UPTIMEROBOT_SETUP.md) — two-monitor setup guide.
+- [`DEPLOYMENT_CHECKLIST.md`](../DEPLOYMENT_CHECKLIST.md) — pre- and
+  post-deployment tasks.

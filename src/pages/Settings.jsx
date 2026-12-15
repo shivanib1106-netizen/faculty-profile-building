@@ -13,6 +13,8 @@ const SETTING_FIELDS = {
   maxUploadSizeMb: 10,
   allowedFileTypesText: '',
   scoringRuleVersion: '',
+  activeProfileId: 'institutional-review',
+  eligibilityProfiles: [],
 };
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -38,6 +40,8 @@ export const Settings = () => {
         maxUploadSizeMb: data?.maxUploadSizeMb ?? 10,
         allowedFileTypesText: (data?.allowedFileTypes || []).join(', '),
         scoringRuleVersion: data?.scoringRuleVersion || '',
+        activeProfileId: data?.activeProfileId || 'institutional-review',
+        eligibilityProfiles: data?.eligibilityProfiles || [],
       });
     } catch (err) {
       setError(err.message || 'Unable to load system settings.');
@@ -82,6 +86,7 @@ export const Settings = () => {
         requireHodRemarksOnRejection: form.requireHodRemarksOnRejection,
         maxUploadSizeMb: Number(form.maxUploadSizeMb),
         allowedFileTypes: fileTypes,
+        activeProfileId: form.activeProfileId,
       };
       const result = await adminApi.updateSettings(payload);
       if (result?.data) {
@@ -97,6 +102,10 @@ export const Settings = () => {
       setSaving(false);
     }
   };
+
+  const selectedProfile = form.eligibilityProfiles.find(
+    (profile) => profile.id === form.activeProfileId
+  );
 
   return (
     <Layout title="Settings">
@@ -122,7 +131,7 @@ export const Settings = () => {
         <div className="settings-layout">
           <form className="academic-card settings-card" onSubmit={handleSubmit} noValidate>
             <div className="academic-card-header">
-              <h2>Institution profile</h2>
+              <h2>Institution profile and scoring defaults</h2>
             </div>
             <div className="academic-card-body">
               <div className="form-group">
@@ -160,6 +169,35 @@ export const Settings = () => {
                   disabled
                 />
                 <span className="form-hint">Managed in API Scoring Rules on the server.</span>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="settings-profile">
+                  Active eligibility profile
+                </label>
+                <select
+                  id="settings-profile"
+                  className="form-control"
+                  value={form.activeProfileId}
+                  onChange={(event) => updateField('activeProfileId', event.target.value)}
+                  disabled={saving}
+                >
+                  {form.eligibilityProfiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.label}
+                      {profile.verificationStatus === 'advisory' ? ' (advisory)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="form-hint">
+                  New score calculations evaluate eligibility against this UGC 2018 profile.
+                  {selectedProfile?.minResearchScore != null
+                    ? ` Minimum research score: ${selectedProfile.minResearchScore}.`
+                    : ' This profile has no prescribed numeric research-score minimum.'}
+                </span>
+                {selectedProfile?.sourceReference && (
+                  <span className="form-hint">{selectedProfile.sourceReference}</span>
+                )}
               </div>
             </div>
 

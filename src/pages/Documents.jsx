@@ -8,6 +8,7 @@ import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import Icon from '../components/Icon';
 import { documentApi } from '../api/documentApi';
+import { activityApi } from '../api/activityApi';
 import { triggerDownload } from '../api/apiClient';
 import { useUploadConfig } from '../hooks/useReferenceData';
 
@@ -33,6 +34,7 @@ export const Documents = () => {
   const { config, error: configError } = useUploadConfig();
 
   const [documents, setDocuments] = useState([]);
+  const [activities, setActivities] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -42,6 +44,7 @@ export const Documents = () => {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState(DOCUMENT_CATEGORIES[0]);
+  const [activityId, setActivityId] = useState('');
   const [file, setFile] = useState(null);
   const [formError, setFormError] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -74,6 +77,26 @@ export const Documents = () => {
     load();
   }, [load]);
 
+  useEffect(() => {
+    let cancelled = false;
+    activityApi
+      .getActivities()
+      .then((data) => {
+        if (!cancelled) setActivities(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setActivities([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activityTitles = useMemo(
+    () => Object.fromEntries(activities.map((activity) => [activity.id, activity.title])),
+    [activities]
+  );
+
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return documents.filter((document) => {
@@ -91,6 +114,7 @@ export const Documents = () => {
   const resetUploadForm = () => {
     setTitle('');
     setCategory(DOCUMENT_CATEGORIES[0]);
+    setActivityId('');
     setFile(null);
     setFormError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -138,6 +162,7 @@ export const Documents = () => {
       const formData = new FormData();
       formData.append('title', title.trim());
       formData.append('category', category);
+      if (activityId) formData.append('activityId', activityId);
       formData.append('file', file);
       const result = await documentApi.uploadDocument(formData);
       const created = result?.data;
@@ -286,7 +311,11 @@ export const Documents = () => {
                   <tr key={document.id}>
                     <td>
                       <div className="table-cell-title">{document.title}</div>
-                      <div className="table-cell-subtext">{document.fileType || 'File'}</div>
+                      <div className="table-cell-subtext">
+                        {document.activity_id
+                          ? `Linked: ${activityTitles[document.activity_id] || 'Activity'}`
+                          : document.fileType || 'File'}
+                      </div>
                     </td>
                     <td>{document.category || '—'}</td>
                     <td>
@@ -357,6 +386,30 @@ export const Documents = () => {
                 <option key={option} value={option}>{option}</option>
               ))}
             </select>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="document-activity">
+              Link to activity (optional)
+            </label>
+            <select
+              id="document-activity"
+              className="form-control"
+              value={activityId}
+              onChange={(event) => setActivityId(event.target.value)}
+              disabled={uploading}
+            >
+              <option value="">Not linked to a specific activity</option>
+              {activities.map((activity) => (
+                <option key={activity.id} value={activity.id}>
+                  {activity.title} — {activity.academicYear || 'Year not set'} ({activity.status})
+                </option>
+              ))}
+            </select>
+            <span className="form-hint">
+              Link evidence to the activity it supports. Official API scores require verified
+              evidence on HOD-approved activities.
+            </span>
           </div>
 
           <div className="form-group">

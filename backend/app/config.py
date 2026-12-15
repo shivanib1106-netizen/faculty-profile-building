@@ -97,6 +97,14 @@ class TestingConfig(Config):
 class ProductionConfig(Config):
     DEBUG = False
     TESTING = False
+    # Never create demo accounts or seed reference data automatically in production.
+    AUTO_SEED = False
+    # Fail closed: only origins explicitly listed in CORS_ORIGINS may call the API.
+    CORS_ORIGINS = [
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
 
 
 config_by_name = {

@@ -5,6 +5,7 @@ import ProtectedRoute from './components/ProtectedRoute';
 import Loading from './components/Loading';
 import ErrorBoundary from './components/ErrorBoundary';
 
+import Landing from './pages/Landing';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import ForgotPassword from './pages/ForgotPassword';
@@ -27,6 +28,7 @@ import ChangePassword from './pages/ChangePassword';
 import HODDashboard from './pages/HODDashboard';
 import HODFacultyMembers from './pages/HODFacultyMembers';
 import HODFacultyProfiles from './pages/HODFacultyProfiles';
+import HodDocumentVerification from './pages/HodDocumentVerification';
 import Verification from './pages/Verification';
 import PendingApprovals from './pages/PendingApprovals';
 import ApprovedActivities from './pages/ApprovedActivities';
@@ -40,6 +42,7 @@ import AcademicYearManagement from './pages/AcademicYearManagement';
 import ScoringRules from './pages/ScoringRules';
 import ActivityCategories from './pages/ActivityCategories';
 import AuditLogs from './pages/AuditLogs';
+import AdminDocumentVerification from './pages/AdminDocumentVerification';
 import Settings from './pages/Settings';
 
 import Forbidden from './pages/Forbidden';
@@ -53,10 +56,12 @@ const ScrollToTop = () => {
   return null;
 };
 
-const RoleHome = () => {
+const RoleHome = ({ publicFallback = false }) => {
   const { user, isLoading } = useAuth();
   if (isLoading) return <Loading fullScreen message="Verifying your session..." />;
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    return publicFallback ? <Landing /> : <Navigate to="/login" replace />;
+  }
   if (user.role === 'admin') return <Navigate to="/admin/dashboard" replace />;
   if (user.role === 'hod') return <Navigate to="/hod/dashboard" replace />;
   return <Navigate to="/faculty/dashboard" replace />;
@@ -70,7 +75,7 @@ export const App = () => (
   <ErrorBoundary>
     <ScrollToTop />
     <Routes>
-      <Route path="/" element={<RoleHome />} />
+      <Route path="/" element={<RoleHome publicFallback />} />
       <Route path="/dashboard" element={<RoleHome />} />
 
       <Route path="/login" element={<Login />} />
@@ -97,6 +102,7 @@ export const App = () => (
       <Route path="/hod/faculty-members" element={guarded(['hod'], <HODFacultyMembers />)} />
       <Route path="/hod/faculty-profiles" element={guarded(['hod'], <HODFacultyProfiles />)} />
       <Route path="/hod/verification" element={guarded(['hod'], <Verification />)} />
+      <Route path="/hod/documents" element={guarded(['hod'], <HodDocumentVerification />)} />
       <Route path="/hod/pending-approvals" element={guarded(['hod'], <PendingApprovals />)} />
       <Route path="/hod/approved-activities" element={guarded(['hod'], <ApprovedActivities />)} />
       <Route path="/hod/rejected-activities" element={guarded(['hod'], <RejectedActivities />)} />
@@ -108,6 +114,7 @@ export const App = () => (
       <Route path="/admin/faculty" element={guarded(['admin'], <FacultyManagement />)} />
       <Route path="/admin/departments" element={guarded(['admin'], <DepartmentManagement />)} />
       <Route path="/admin/academic-years" element={guarded(['admin'], <AcademicYearManagement />)} />
+      <Route path="/admin/documents" element={guarded(['admin'], <AdminDocumentVerification />)} />
       <Route path="/admin/scoring-rules" element={guarded(['admin'], <ScoringRules />)} />
       <Route path="/admin/categories" element={guarded(['admin'], <ActivityCategories />)} />
       <Route path="/admin/reports" element={guarded(['admin'], <Reports />)} />

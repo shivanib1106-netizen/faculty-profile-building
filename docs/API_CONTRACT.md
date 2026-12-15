@@ -20,8 +20,8 @@ All network access is centralised in `src/api/`:
 | `activityApi.js` | Category I/II/III activity CRUD and submission |
 | `documentApi.js` | Supporting document vault |
 | `scoreApi.js` | Read-only score retrieval and category breakdown |
-| `hodApi.js` | Department summary, faculty, verification, department reports |
-| `adminApi.js` | Users, departments, academic years, scoring rules, categories, audit, settings |
+| `hodApi.js` | Department summary, faculty, activity/document verification, department reports |
+| `adminApi.js` | Users, departments, academic years, scoring rules, categories, document verification, audit, settings |
 | `reportApi.js` | Faculty and institution report preview / PDF download |
 | `notificationApi.js` | Notification feed |
 | `systemApi.js` | Shared reference data (academic years, categories, upload limits) |
@@ -61,7 +61,7 @@ configured value. If the variable is omitted the client falls back to `/api`
 
 ### Authentication
 
-Every route except the four public auth routes requires:
+Every API route under `/api` except the four public auth routes requires:
 
 ```
 Authorization: Bearer <token>
@@ -131,6 +131,26 @@ CORS(app, resources={r"/api/*": {"origins": ["http://localhost:3000"]}},
 
 Alternatively serve the built frontend from Flask and use a same-origin `/api`
 prefix.
+
+### Public health endpoints (outside `/api`)
+
+These two routes are intentionally unauthenticated and are used by external
+uptime monitoring. They return no user data, credentials, database names or
+connection details.
+
+| Method | Path | Success | Failure |
+| --- | --- | --- | --- |
+| GET | `/health` | `200` `{"status":"healthy","service":"Faculty Profile Builder API"}` | — |
+| GET | `/health/ready` | `200` `{"status":"ready","database":"connected"}` | `503` `{"status":"not_ready","database":"disconnected"}` |
+
+- `/health` does not query MongoDB; it is the liveness check for UptimeRobot.
+- `/health/ready` pings MongoDB and is kept separate from liveness.
+- Both send `Cache-Control: no-store`.
+- CORS headers are not added to these routes because they live outside `/api/*`;
+  server-to-server monitors do not need CORS.
+
+See [`../HEALTH_CHECK_DOCUMENTATION.md`](../HEALTH_CHECK_DOCUMENTATION.md) for
+testing and operational details.
 
 ---
 
@@ -462,6 +482,9 @@ Upload form fields:
 - `category` (string, required) — one of `Educational Qualification`,
   `Work Experience`, `Research Publication`, `Workshop / FDP`,
   `Teaching Material`, `Patent / Project`, `Other Academic Record`
+- `activityId` (string, optional) — links the evidence to one of the faculty
+  member's activities so a verified document can satisfy evidence gating for
+  that activity
 - `file` (binary, required)
 
 Document metadata:
@@ -475,16 +498,44 @@ Document metadata:
   "fileSize": "2.4 MB",
   "fileType": "application/pdf",
   "uploadDate": "2026-08-15",
-  "status": "Verified"
+  "status": "Verified",
+  "activityId": null,
+  "activityTitle": null,
+  "facultyName": "Dr. Ramesh Sharma",
+  "employeeId": "FAC101",
+  "department": "Computer Science and Engineering",
+  "remarks": "",
+  "verifiedByName": "Dr. Sunita Deshmukh",
+  "verifiedAt": "2026-08-16T09:30:00Z"
 }
 ```
 
 `status` is `Pending`, `Verified` or `Rejected`. `fileSize` is a display string
 (for example `"2.4 MB"`). Store the file outside the web root and stream it only
-through the authenticated download route.
+through the authenticated download route. The faculty list omits the verifier
+and department context, which appear on the verification queues.
 
 Upload limits come from `GET /config/upload`; the server must independently
 validate MIME type and size.
+
+Verification queues:
+
+| Method | Path | Role | Query / body |
+| --- | --- | --- | --- |
+| `GET` | `/hod/documents` | hod | `status`, `category`, `facultyId`, `search` |
+| `PUT` | `/hod/documents/{id}/verify` | hod | `{ status, remarks }` |
+| `GET` | `/admin/documents` | admin | `status`, `category`, `facultyId`, `search` |
+| `PUT` | `/admin/documents/{id}/verify` | admin | `{ status, remarks }` |
+
+- `status` is `Pending` (queue default), `Verified`, `Rejected` or `all`.
+- `search` matches document title, original filename and category, plus the
+  owning faculty member's name or employee ID.
+- HOD routes are department-scoped. A `facultyId` from another department
+  returns `403`; verifying another department's document also returns `403`.
+- Verification `status` must be `Verified` or `Rejected` (`400` otherwise).
+  `remarks` is mandatory when rejecting.
+- A successful decision notifies the faculty owner and writes an audit log
+  entry. The response returns the updated document context.
 
 ---
 
@@ -498,7 +549,7 @@ are calculated and persisted only by the backend; the frontend displays them.
 | --- | --- | --- | --- |
 | `GET` | `/scores` | `academicYear` (optional) | Latest official score, or a provisional preview |
 | `GET` | `/scores/category/{key}` | `academicYear` (optional) | One category score object |
-| `POST` | `/scores/calculate` | `{ calculationType, academicYear, facultyId? }` | `{ success, message, data: score }` |
+| `POST` | `/scores/calculate` | `{ calculationType, academicYear, facultyId?, profileId? }` | `{ success, message, data: score }` |
 | `GET` | `/scores/history` | `academicYear`, `facultyId` (HOD/admin) | Array of calculation summaries |
 | `GET` | `/scores/history/{id}` | — | Persisted calculation document |
 
@@ -509,6 +560,12 @@ and by default only activities whose linked evidence is verified) or
 `ALL_ACTIVITIES` (provisional preview that may include pending/draft items).
 Faculty may calculate their own score. HODs may calculate for faculty in their
 department; administrators may calculate for any faculty member.
+
+`profileId` is admin-only. It overrides the institution's active advisory
+eligibility profile for that calculation; any other role receives `400`.
+`GET /scores/history` is role-scoped: an HOD may only request faculty in their
+own department (`403` otherwise), and an invalid `facultyId` returns `422`.
+`GET /scores/history/{id}` applies the same ownership and department checks.
 
 Score object:
 
@@ -586,6 +643,9 @@ Cross-department access returns `403`; unknown records return `404`.
   "pendingVerification": 2,
   "approvedActivities": 3,
   "rejectedActivities": 1,
+  "pendingDocuments": 1,
+  "verifiedDocuments": 4,
+  "rejectedDocuments": 1,
   "recentSubmissions": [ /* up to 6 activity objects */ ],
   "facultyScoreOverview": [
     {
@@ -669,6 +729,17 @@ Request:
 - Response: `{ "success": true, "message": "...", "data": activity }`.
 - The backend should notify the faculty member and write an audit log entry.
 
+### Department documents
+
+| Method | Path | Request | Response |
+| --- | --- | --- | --- |
+| `GET` | `/hod/documents` | `status`, `category`, `facultyId`, `search` | Array of document context objects |
+| `PUT` | `/hod/documents/{id}/verify` | `{ status, remarks }` | `{ success, message, data: document }` |
+
+Department-scoped evidence verification. See
+[Documents](#5-documents) for filtering and state rules. Cross-department
+documents and faculty filters return `403`.
+
 ### Department reports
 
 | Method | Path | Query | Response |
@@ -694,6 +765,10 @@ All routes require `role = admin`.
   "totalDepartments": 5,
   "totalActivities": 7,
   "pendingApprovals": 2,
+  "totalDocuments": 6,
+  "pendingDocuments": 1,
+  "verifiedDocuments": 4,
+  "rejectedDocuments": 1,
   "activeAcademicYear": "2026-2027",
   "systemActivitySummary": [
     { "id": "66f1c2a4e8b34d0012ab34cd", "action": "User Created", "target": "Dr. Vivek Kulkarni (FAC103)", "time": "2026-11-12T09:12:00Z" }
@@ -732,6 +807,16 @@ User create/update body:
 - The status endpoint toggles `active` ↔ `inactive` and must refuse to
   deactivate the requesting admin's own account (`409`).
 - Duplicate email returns `409`.
+
+### Document verification
+
+| Method | Path | Request | Response |
+| --- | --- | --- | --- |
+| `GET` | `/admin/documents` | `status`, `category`, `facultyId`, `search` | Array of document context objects |
+| `PUT` | `/admin/documents/{id}/verify` | `{ status, remarks }` | `{ success, message, data: document }` |
+
+Institution-wide evidence queue. See [Documents](#5-documents) for filters,
+rejection-remarks rules, notification and audit behaviour.
 
 ### Departments
 
@@ -838,12 +923,29 @@ actions.
   "allowedFileTypes": ["pdf", "jpg", "jpeg", "png"],
   "scoringRuleVersion": "UGC-2018-ARS-v1.0",
   "activeFrameworkId": "ugc-2018-ars",
-  "frameworkName": "UGC 2018 Academic/Research Score"
+  "frameworkName": "UGC 2018 Academic/Research Score",
+  "activeProfileId": "institutional-review",
+  "activeProfileLabel": "Institutional review (no prescribed minimum)",
+  "eligibilityProfiles": [
+    {
+      "id": "institutional-review",
+      "label": "Institutional review (no prescribed minimum)",
+      "cadre": "Any",
+      "minResearchScore": null,
+      "minPublications": null,
+      "minCategories": 3,
+      "verificationStatus": "advisory",
+      "sourceReference": "UGC Regulations 2018, Appendix II, Table 2 notes"
+    }
+  ]
 }
 ```
 
 The update body may omit `scoringRuleVersion` (it is read-only in the UI and
-derived from the active scoring rules).
+derived from the active scoring rules). It may include `activeProfileId` to
+choose the institution-wide advisory eligibility profile; the id must exist in
+the active framework's `profiles` list (`422` otherwise). The profile only
+affects eligibility checks, never the awarded points.
 
 ---
 
@@ -955,6 +1057,8 @@ hardcoded in the UI.
 
 | Method | Path | Role |
 | --- | --- | --- |
+| GET | `/health` | public (unauthenticated) |
+| GET | `/health/ready` | public (unauthenticated) |
 | POST | `/auth/login` | public |
 | POST | `/auth/register` | public |
 | POST | `/auth/forgot-password` | public |
@@ -987,6 +1091,8 @@ hardcoded in the UI.
 | GET | `/hod/faculty/{id}/scores` | hod |
 | GET | `/hod/verifications` | hod |
 | POST | `/hod/activities/{id}/verify` | hod |
+| GET | `/hod/documents` | hod |
+| PUT | `/hod/documents/{id}/verify` | hod |
 | GET | `/hod/reports` | hod |
 | GET | `/hod/reports/download` | hod |
 | GET | `/admin/metrics` | admin |
@@ -994,6 +1100,8 @@ hardcoded in the UI.
 | PUT | `/admin/users/{id}` | admin |
 | PATCH | `/admin/users/{id}/status` | admin |
 | GET | `/admin/faculty` | admin |
+| GET | `/admin/documents` | admin |
+| PUT | `/admin/documents/{id}/verify` | admin |
 | GET/POST | `/admin/departments` | admin |
 | PUT | `/admin/departments/{id}` | admin |
 | GET/POST | `/admin/academic-years` | admin |

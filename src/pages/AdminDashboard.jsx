@@ -55,6 +55,20 @@ export const AdminDashboard = () => {
 
       <ErrorMessage message={error} onRetry={load} />
 
+      {!loading && (metrics?.pendingDocuments ?? 0) > 0 && (
+        <div className="alert-box alert-box-warning" role="status">
+          <Icon name="alert" size={16} />
+          <div>
+            <strong>{metrics.pendingDocuments}</strong> supporting document(s) are awaiting
+            verification. Verified evidence is required before affected activities can count
+            towards an official API score.{' '}
+            <Link to="/admin/documents" className="table-btn">
+              Review documents
+            </Link>
+          </div>
+        </div>
+      )}
+
       {loading ? (
         <Loading message="Loading system overview..." />
       ) : (
@@ -82,11 +96,18 @@ export const AdminDashboard = () => {
             </div>
           </div>
 
-          <div className="grid-3">
+          <div className="grid-4">
             <Link to="/admin/departments" className="quick-action-card">
               <div className="quick-action-icon"><Icon name="building" size={22} /></div>
               <h4 className="quick-action-title">Departments</h4>
               <p className="quick-action-desc">Maintain department records and Heads of Department.</p>
+            </Link>
+            <Link to="/admin/documents" className="quick-action-card">
+              <div className="quick-action-icon"><Icon name="folder" size={22} /></div>
+              <h4 className="quick-action-title">Document verification</h4>
+              <p className="quick-action-desc">
+                {metrics?.pendingDocuments ?? 0} pending • Verify evidence used in official scores.
+              </p>
             </Link>
             <Link to="/admin/scoring-rules" className="quick-action-card">
               <div className="quick-action-icon"><Icon name="edit" size={22} /></div>
@@ -135,6 +156,12 @@ export const AdminDashboard = () => {
             <div>
               <span className="info-strip-label">Total activities</span>
               <span>{metrics?.totalActivities ?? 0}</span>
+            </div>
+            <div>
+              <span className="info-strip-label">Documents pending / verified</span>
+              <span>
+                {metrics?.pendingDocuments ?? 0} / {metrics?.verifiedDocuments ?? 0}
+              </span>
             </div>
             <div>
               <span className="info-strip-label">Academic year</span>

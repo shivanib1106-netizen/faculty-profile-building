@@ -24,6 +24,17 @@ export const hodApi = {
   verifyActivity: (activityId, { status, remarks }) =>
     apiClient.post(`/hod/activities/${activityId}/verify`, { status, remarks }),
 
+  getDocuments: (filters = {}) => {
+    const params = new URLSearchParams();
+    ['status', 'search', 'facultyId', 'category'].forEach((key) => {
+      if (filters[key] && filters[key] !== 'all') params.append(key, filters[key]);
+    });
+    const qs = params.toString();
+    return apiClient.get(`/hod/documents${qs ? `?${qs}` : ''}`);
+  },
+  verifyDocument: (id, { status, remarks }) =>
+    apiClient.put(`/hod/documents/${id}/verify`, { status, remarks }),
+
   getDepartmentReports: (type, academicYear) =>
     apiClient.get(
       `/hod/reports?type=${encodeURIComponent(type)}&academicYear=${encodeURIComponent(academicYear)}`

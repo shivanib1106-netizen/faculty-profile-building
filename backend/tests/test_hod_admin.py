@@ -348,6 +348,11 @@ def test_admin_settings_audit_faculty_and_reports(client, admin_headers):
     original = settings.get_json()
     assert original["activeFrameworkId"] == "ugc-2018-ars"
     assert original["frameworkName"] == "UGC 2018 Academic/Research Score"
+    assert original["activeProfileId"] == "institutional-review"
+    assert any(
+        profile["id"] == "cas-professor"
+        for profile in original["eligibilityProfiles"]
+    )
 
     updated = client.put(
         "/api/admin/settings",
@@ -370,6 +375,24 @@ def test_admin_settings_audit_faculty_and_reports(client, admin_headers):
         json={"maxUploadSizeMb": 1000},
     )
     assert invalid.status_code == 422
+
+    profile_update = client.put(
+        "/api/admin/settings",
+        headers=admin_headers,
+        json={"activeProfileId": "cas-professor"},
+    )
+    assert profile_update.status_code == 200
+    assert profile_update.get_json()["data"]["activeProfileId"] == "cas-professor"
+    assert profile_update.get_json()["data"]["activeProfileLabel"].startswith(
+        "CAS promotion"
+    )
+
+    invalid_profile = client.put(
+        "/api/admin/settings",
+        headers=admin_headers,
+        json={"activeProfileId": "not-a-profile"},
+    )
+    assert invalid_profile.status_code == 422
 
     audit = client.get("/api/admin/audit-logs", headers=admin_headers)
     assert audit.status_code == 200

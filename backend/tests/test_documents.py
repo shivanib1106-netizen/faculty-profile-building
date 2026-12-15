@@ -121,6 +121,112 @@ def test_upload_can_link_activity_and_delete_unlinks(
     assert refreshed["documentId"] is None
 
 
+def test_admin_and_hod_document_verification_workflow(
+    client, faculty_headers, hod_headers, admin_headers
+):
+    faculty = client.get("/api/auth/me", headers=faculty_headers).get_json()
+    document = _upload(client, faculty_headers, title="Verification evidence").get_json()[
+        "data"
+    ]
+
+    queue = client.get("/api/admin/documents", headers=admin_headers)
+    assert queue.status_code == 200
+    item = next(entry for entry in queue.get_json() if entry["id"] == document["id"])
+    assert item["status"] == "Pending"
+    assert item["facultyName"]
+    assert item["employeeId"] == faculty["employeeId"]
+    assert item["department"]
+    assert item["downloadUrl"].endswith("/download")
+
+    filtered = client.get(
+        f"/api/admin/documents?status=Pending&facultyId={faculty['id']}",
+        headers=admin_headers,
+    )
+    assert filtered.status_code == 200
+    assert [entry["id"] for entry in filtered.get_json()] == [document["id"]]
+
+    searched = client.get(
+        "/api/admin/documents?search=Verification", headers=admin_headers
+    )
+    assert searched.status_code == 200
+    assert any(entry["id"] == document["id"] for entry in searched.get_json())
+
+    invalid_filter = client.get(
+        "/api/admin/documents?status=Unknown", headers=admin_headers
+    )
+    assert invalid_filter.status_code == 422
+
+    verified = client.put(
+        f"/api/admin/documents/{document['id']}/verify",
+        headers=admin_headers,
+        json={"status": "Verified", "remarks": "Original certificate checked."},
+    )
+    assert verified.status_code == 200, verified.get_json()
+    payload = verified.get_json()["data"]
+    assert payload["status"] == "Verified"
+    assert payload["remarks"] == "Original certificate checked."
+    assert payload["verifiedByName"]
+    assert payload["verifiedAt"]
+
+    metrics = client.get("/api/admin/metrics", headers=admin_headers).get_json()
+    assert metrics["totalDocuments"] >= 1
+    assert {
+        "pendingDocuments",
+        "verifiedDocuments",
+        "rejectedDocuments",
+    } <= set(metrics)
+
+    # The HOD queue is scoped to the department and can also verify evidence.
+    hod_queue = client.get("/api/hod/documents", headers=hod_headers)
+    assert hod_queue.status_code == 200
+    assert any(entry["id"] == document["id"] for entry in hod_queue.get_json())
+
+    rejected_document = _upload(
+        client, faculty_headers, title="Rejected evidence"
+    ).get_json()["data"]
+    missing_remarks = client.put(
+        f"/api/hod/documents/{rejected_document['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Rejected"},
+    )
+    assert missing_remarks.status_code == 422
+    rejected = client.put(
+        f"/api/hod/documents/{rejected_document['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Rejected", "remarks": "The scan is not legible."},
+    )
+    assert rejected.status_code == 200
+    assert rejected.get_json()["data"]["status"] == "Rejected"
+
+    notifications = client.get("/api/notifications", headers=faculty_headers)
+    assert notifications.status_code == 200
+    titles = {item["title"] for item in notifications.get_json()}
+    assert {"Document Verified", "Document Rejected"} <= titles
+
+    # A HOD cannot verify evidence that belongs to another department.
+    outside_headers = headers(client, "faculty3@college.edu")
+    outside_document = _upload(
+        client, outside_headers, title="Other department evidence"
+    ).get_json()["data"]
+    forbidden = client.put(
+        f"/api/hod/documents/{outside_document['id']}/verify",
+        headers=hod_headers,
+        json={"status": "Verified", "remarks": "Should not be allowed."},
+    )
+    assert forbidden.status_code == 403
+    outside_queue = client.get(
+        f"/api/hod/documents?facultyId={outside_document['faculty_id']}",
+        headers=hod_headers,
+    )
+    assert outside_queue.status_code == 403
+
+    # Faculty accounts cannot use the verification queues.
+    assert (
+        client.get("/api/admin/documents", headers=faculty_headers).status_code == 403
+    )
+    assert client.get("/api/hod/documents", headers=faculty_headers).status_code == 403
+
+
 def test_document_access_is_scoped(client, faculty_headers, hod_headers, admin_headers):
     document = _upload(client, faculty_headers).get_json()["data"]
 

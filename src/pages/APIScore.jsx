@@ -10,10 +10,15 @@ import { useAcademicYears } from '../hooks/useReferenceData';
 import { formatDate } from '../utils/helpers';
 
 const scorePercent = (score, cap) => {
+  const numericCap = Number(cap);
+  if (!Number.isFinite(numericCap) || numericCap <= 0) return null;
   const numericScore = Number(score) || 0;
-  const numericCap = Number(cap) || 0;
-  if (!numericCap) return 0;
   return Math.max(0, Math.min(100, Math.round((numericScore / numericCap) * 100)));
+};
+
+const formatCap = (cap) => {
+  const numeric = Number(cap);
+  return Number.isFinite(numeric) && numeric > 0 ? cap : 'Not prescribed';
 };
 
 export const APIScore = () => {
@@ -128,7 +133,7 @@ export const APIScore = () => {
               </div>
               <div>
                 <dt>Applicable cap</dt>
-                <dd>{overall.applicableCap ?? '—'}</dd>
+                <dd>{formatCap(overall.applicableCap)}</dd>
               </div>
               <div>
                 <dt>Final accepted</dt>
@@ -183,12 +188,24 @@ export const APIScore = () => {
                         <span>
                           Final <strong>{category.finalScore ?? '—'}</strong>
                         </span>
-                        <span>Cap {category.applicableCap ?? '—'}</span>
+                        <span>
+                          {percent === null
+                            ? 'No prescribed cap'
+                            : `Cap ${category.applicableCap}`}
+                        </span>
                       </div>
-                      <div className="progress-bar-track">
-                        <div className="progress-bar-fill" style={{ width: `${percent}%` }}></div>
-                      </div>
-                      <span className="score-percent-note">{percent}% of applicable cap</span>
+                      {percent !== null ? (
+                        <>
+                          <div className="progress-bar-track">
+                            <div className="progress-bar-fill" style={{ width: `${percent}%` }}></div>
+                          </div>
+                          <span className="score-percent-note">{percent}% of applicable cap</span>
+                        </>
+                      ) : (
+                        <span className="score-percent-note">
+                          No category cap is prescribed for this component.
+                        </span>
+                      )}
                     </div>
 
                     {(category.breakdown || []).length > 0 && (

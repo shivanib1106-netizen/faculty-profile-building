@@ -9,6 +9,21 @@ dist-ssr/
 .env
 .env.local
 .env.*.local
+backend/.env
+backend/.env.local
+
+# Python caches and local uploads (backend/.gitignore adds backend details)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+backend/uploads/
+backend/tests/test_uploads/
+
+# Hosting CLI state
+.vercel/
+.netlify/
 
 # Logs
 npm-debug.log*

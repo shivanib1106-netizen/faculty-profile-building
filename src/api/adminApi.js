@@ -10,6 +10,17 @@ export const adminApi = {
 
   getFacultyManagementList: () => apiClient.get('/admin/faculty'),
 
+  getDocuments: (filters = {}) => {
+    const params = new URLSearchParams();
+    ['status', 'search', 'facultyId', 'category'].forEach((key) => {
+      if (filters[key] && filters[key] !== 'all') params.append(key, filters[key]);
+    });
+    const qs = params.toString();
+    return apiClient.get(`/admin/documents${qs ? `?${qs}` : ''}`);
+  },
+  verifyDocument: (id, { status, remarks }) =>
+    apiClient.put(`/admin/documents/${id}/verify`, { status, remarks }),
+
   getDepartments: () => apiClient.get('/admin/departments'),
   createDepartment: (deptData) => apiClient.post('/admin/departments', deptData),
   updateDepartment: (id, deptData) => apiClient.put(`/admin/departments/${id}`, deptData),

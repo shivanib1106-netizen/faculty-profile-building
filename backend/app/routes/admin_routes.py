@@ -20,6 +20,11 @@ from app.serializers import (
 )
 from app.services.activity_service import resolve_year
 from app.services.calculation_service import dashboard_score, get_settings
+from app.services.document_service import (
+    apply_document_verification,
+    build_document_query,
+    document_context,
+)
 from app.services.reports import build_institution_report, render_pdf
 from app.services.ugc_rules import FRAMEWORK_ID, RULE_VERSION, seed_ugc_rules
 from app.utils.activity_log import write_audit
@@ -92,6 +97,16 @@ def metrics():
             "totalDepartments": db.departments.count_documents({}),
             "totalActivities": db.activities.count_documents({}),
             "pendingApprovals": db.activities.count_documents({"status": "Pending"}),
+            "totalDocuments": db.documents.count_documents({}),
+            "pendingDocuments": db.documents.count_documents(
+                {"verification_status": "Pending"}
+            ),
+            "verifiedDocuments": db.documents.count_documents(
+                {"verification_status": "Verified"}
+            ),
+            "rejectedDocuments": db.documents.count_documents(
+                {"verification_status": "Rejected"}
+            ),
             "activeAcademicYear": (year or {}).get("year_label"),
             "systemActivitySummary": [
                 {
@@ -336,6 +351,41 @@ def faculty_management_list():
             }
         )
     return jsonify(payload)
+
+
+# ----------------------------------------------------------- documents
+@admin_bp.get("/documents")
+@jwt_required()
+@role_required("admin")
+def list_documents_for_verification():
+    db = get_db()
+    query = build_document_query(db, request.args)
+    documents = list(
+        db.documents.find(query).sort([("upload_date", -1), ("_id", -1)]).limit(500)
+    )
+    return jsonify([document_context(document, db) for document in documents])
+
+
+@admin_bp.put("/documents/<document_id>/verify")
+@jwt_required()
+@role_required("admin")
+def verify_document(document_id):
+    actor = current_user()
+    db = get_db()
+    try:
+        document = db.documents.find_one({"_id": ObjectId(str(document_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid document id.") from exc
+    if not document:
+        raise NotFoundError("Document not found.")
+    data = json_body()
+    updated = apply_document_verification(
+        document, actor, data.get("status"), data.get("remarks")
+    )
+    return success(
+        document_context(updated, db),
+        f"Document {str(updated.get('verification_status')).lower()} successfully.",
+    )
 
 
 # --------------------------------------------------------------- departments
@@ -633,6 +683,11 @@ def _settings_payload(db=None):
     db = db if db is not None else get_db()
     settings = get_settings(db)
     framework = db.frameworks.find_one({"framework_id": FRAMEWORK_ID}) or {}
+    profiles = framework.get("profiles", [])
+    active_profile_id = settings.get("active_profile_id") or "institutional-review"
+    active_profile = next(
+        (item for item in profiles if item.get("profile_id") == active_profile_id), None
+    )
     return {
         "institutionName": settings.get("institution_name"),
         "supportEmail": settings.get("support_email"),
@@ -649,6 +704,21 @@ def _settings_payload(db=None):
         or RULE_VERSION,
         "activeFrameworkId": settings.get("active_framework_id", FRAMEWORK_ID),
         "frameworkName": framework.get("name"),
+        "activeProfileId": active_profile_id,
+        "activeProfileLabel": (active_profile or {}).get("label"),
+        "eligibilityProfiles": [
+            {
+                "id": item.get("profile_id"),
+                "label": item.get("label"),
+                "cadre": item.get("cadre"),
+                "minResearchScore": item.get("min_research_score"),
+                "minPublications": item.get("min_publications"),
+                "minCategories": item.get("min_categories"),
+                "verificationStatus": item.get("verification_status"),
+                "sourceReference": item.get("source_reference"),
+            }
+            for item in profiles
+        ],
     }
 
 
@@ -698,6 +768,22 @@ def update_admin_settings():
                 if str(item).strip()
             }
         )
+    if data.get("activeProfileId") is not None:
+        profile_id = clean_str(
+            data.get("activeProfileId"),
+            "Eligibility profile",
+            required=True,
+            max_length=80,
+        )
+        framework = db.frameworks.find_one({"framework_id": FRAMEWORK_ID})
+        if not framework:
+            framework = seed_ugc_rules(db)
+        valid_profiles = {
+            item.get("profile_id") for item in (framework or {}).get("profiles", [])
+        }
+        if profile_id not in valid_profiles:
+            raise ValidationError("Select a valid eligibility profile for this framework.")
+        updates["active_profile_id"] = profile_id
     updates["updated_at"] = now_utc()
     db.system_settings.update_one(
         {"_id": "global"}, {"$set": updates, "$setOnInsert": {"created_at": now_utc()}}, upsert=True

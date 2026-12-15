@@ -208,6 +208,95 @@ const filterActivities = (list, query) => {
   return result;
 };
 
+const documentContext = (document) => {
+  const faculty = db.users.find((user) => user.id === document.facultyId);
+  const department = faculty ? departmentOf(faculty) : null;
+  const activity = document.activityId
+    ? db.activities.find((item) => item.id === document.activityId)
+    : null;
+  const verifier = document.verifiedByUserId
+    ? db.users.find((user) => user.id === document.verifiedByUserId)
+    : null;
+  return {
+    ...document,
+    verification_status: document.status,
+    status: document.status,
+    facultyId: document.facultyId ?? null,
+    faculty_id: document.facultyId ?? null,
+    facultyName: faculty?.name || null,
+    facultyEmail: faculty?.email || null,
+    employeeId: faculty?.employeeId || null,
+    department: department?.name || faculty?.department || null,
+    departmentId: department?.id ?? faculty?.departmentId ?? null,
+    activityTitle: activity?.title || null,
+    activityId: document.activityId ?? null,
+    verifiedByName: verifier?.name || document.verifiedBy || null,
+    uploadedAt: document.uploadDate || null,
+    verifiedAt: document.verifiedAt || null,
+  };
+};
+
+const filterDocuments = (list, query) => {
+  let result = [...list];
+  if (query.status && query.status !== 'all') {
+    result = result.filter(
+      (doc) => String(doc.status || '').toLowerCase() === String(query.status).toLowerCase()
+    );
+  }
+  if (query.category && query.category !== 'all') {
+    result = result.filter((doc) => doc.category === query.category);
+  }
+  if (query.facultyId) {
+    result = result.filter((doc) => String(doc.facultyId) === String(query.facultyId));
+  }
+  if (query.search) {
+    const needle = query.search.toLowerCase();
+    result = result.filter((doc) => {
+      const context = documentContext(doc);
+      return [doc.title, doc.fileName, doc.category, context.facultyName, context.employeeId]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle);
+    });
+  }
+  return result;
+};
+
+const documentsForDepartment = (departmentId) => {
+  const facultyIds = db.users
+    .filter((user) => user.role === 'faculty' && user.departmentId === departmentId)
+    .map((user) => user.id);
+  return db.documents.filter((document) => facultyIds.includes(document.facultyId));
+};
+
+const applyDocumentVerification = (document, actor, body) => {
+  if (!['Verified', 'Rejected'].includes(body?.status)) {
+    throw new MockHttpError(400, 'Verification status must be Verified or Rejected.');
+  }
+  if (body.status === 'Rejected' && !String(body.remarks || '').trim()) {
+    throw new MockHttpError(400, 'Remarks are required when rejecting a document.');
+  }
+  document.status = body.status;
+  document.remarks = body.remarks || '';
+  document.verifiedByUserId = actor.id;
+  document.verifiedBy = actor.name;
+  document.verifiedAt = nowIso();
+  saveDb();
+  notify(
+    document.facultyId,
+    `Document ${body.status}`,
+    `Your supporting document "${document.title}" was ${body.status.toLowerCase()}.` +
+      (document.remarks ? ` Remarks: ${document.remarks}` : ''),
+    body.status === 'Verified' ? 'approval' : 'remarks'
+  );
+  logAudit(actor, `Document ${body.status}`, `${document.title} (DOC-${document.id})`);
+  return {
+    success: true,
+    message: `Document ${body.status.toLowerCase()} successfully.`,
+    data: documentContext(document),
+  };
+};
+
 const facultySummary = (user) => {
   const profile = profileFor(user);
   const score = db.scores[user.id] || {
@@ -506,15 +595,22 @@ const routes = [
   {
     method: 'GET',
     pattern: /^\/documents$/,
-    handler: () => db.documents,
+    handler: (_params, _body, _query, token) => {
+      const user = requireUser(token);
+      return db.documents.filter((document) => document.facultyId === user.id);
+    },
   },
   {
     method: 'POST',
     pattern: /^\/documents\/upload$/,
-    handler: (_params, body) => {
+    handler: (_params, body, _query, token) => {
+      const user = requireUser(token);
       const file = body instanceof FormData ? body.get('file') : null;
+      const activityId = Number(body.get?.('activityId'));
       const doc = {
         id: nextId(db.documents),
+        facultyId: user.id,
+        activityId: activityId || null,
         title: body.get?.('title') || file?.name || 'Uploaded Document',
         category: body.get?.('category') || 'General Academic',
         fileName: file?.name || 'document.pdf',
@@ -522,6 +618,7 @@ const routes = [
         fileType: file?.type || 'application/pdf',
         uploadDate: today(),
         status: 'Pending',
+        remarks: '',
       };
       db.documents.unshift(doc);
       saveDb();
@@ -579,6 +676,7 @@ const routes = [
       const department = departmentOf(hod);
       const faculty = db.users.filter((u) => u.role === 'faculty' && u.departmentId === hod.departmentId);
       const activities = db.activities.filter((a) => a.department === department?.name);
+      const documents = documentsForDepartment(hod.departmentId);
       return {
         departmentName: department?.name || hod.department,
         totalFaculty: faculty.length,
@@ -586,6 +684,9 @@ const routes = [
         pendingVerification: activities.filter((a) => ['Pending', 'Submitted'].includes(a.status)).length,
         approvedActivities: activities.filter((a) => a.status === 'Approved').length,
         rejectedActivities: activities.filter((a) => a.status === 'Rejected').length,
+        pendingDocuments: documents.filter((doc) => doc.status === 'Pending').length,
+        verifiedDocuments: documents.filter((doc) => doc.status === 'Verified').length,
+        rejectedDocuments: documents.filter((doc) => doc.status === 'Rejected').length,
         recentSubmissions: activities.filter((a) => a.status !== 'Draft').slice(0, 6),
         facultyScoreOverview: faculty.map((member) => ({
           id: member.id,
@@ -699,6 +800,28 @@ const routes = [
       return { success: true, message: `Activity ${body.status.toLowerCase()} successfully.`, data: activity };
     },
   },
+  {
+    method: 'GET',
+    pattern: /^\/hod\/documents$/,
+    handler: (_params, _body, query, token) => {
+      const hod = requireRole(token, ['hod']);
+      return filterDocuments(documentsForDepartment(hod.departmentId), query).map(documentContext);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: /^\/hod\/documents\/(\d+)\/verify$/,
+    handler: (params, body, _query, token) => {
+      const hod = requireRole(token, ['hod']);
+      const document = db.documents.find((doc) => String(doc.id) === params[0]);
+      if (!document) throw new MockHttpError(404, 'Document not found.');
+      const owner = db.users.find((user) => user.id === document.facultyId);
+      if (!owner || owner.departmentId !== hod.departmentId) {
+        throw new MockHttpError(403, 'This document belongs to another department.');
+      }
+      return applyDocumentVerification(document, hod, body);
+    },
+  },
 
   // ----------------------------------------------------------------- Admin
   {
@@ -713,6 +836,10 @@ const routes = [
         totalDepartments: db.departments.length,
         totalActivities: db.activities.length,
         pendingApprovals: db.activities.filter((a) => ['Pending', 'Submitted'].includes(a.status)).length,
+        totalDocuments: db.documents.length,
+        pendingDocuments: db.documents.filter((doc) => doc.status === 'Pending').length,
+        verifiedDocuments: db.documents.filter((doc) => doc.status === 'Verified').length,
+        rejectedDocuments: db.documents.filter((doc) => doc.status === 'Rejected').length,
         activeAcademicYear: db.academicYears.find((y) => y.status === 'Active')?.year || 'Not configured',
         systemActivitySummary: db.auditLogs.slice(0, 5).map((log) => ({
           id: log.id,
@@ -809,6 +936,24 @@ const routes = [
             currentScore: db.scores[member.id]?.overallScore?.finalAccepted ?? null,
           };
         });
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/admin\/documents$/,
+    handler: (_params, _body, query, token) => {
+      requireRole(token, ['admin']);
+      return filterDocuments(db.documents, query).map(documentContext);
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: /^\/admin\/documents\/(\d+)\/verify$/,
+    handler: (params, body, _query, token) => {
+      const admin = requireRole(token, ['admin']);
+      const document = db.documents.find((doc) => String(doc.id) === params[0]);
+      if (!document) throw new MockHttpError(404, 'Document not found.');
+      return applyDocumentVerification(document, admin, body);
     },
   },
   {
@@ -964,7 +1109,19 @@ const routes = [
     pattern: /^\/admin\/settings$/,
     handler: (_params, body, _query, token) => {
       const admin = requireRole(token, ['admin']);
+      if (
+        body.activeProfileId &&
+        !(db.settings.eligibilityProfiles || []).some(
+          (profile) => profile.id === body.activeProfileId
+        )
+      ) {
+        throw new MockHttpError(422, 'Select a valid eligibility profile for this framework.');
+      }
       db.settings = { ...db.settings, ...body };
+      const selected = (db.settings.eligibilityProfiles || []).find(
+        (profile) => profile.id === db.settings.activeProfileId
+      );
+      db.settings.activeProfileLabel = selected?.label || db.settings.activeProfileLabel;
       saveDb();
       logAudit(admin, 'Settings Updated', 'System settings');
       return { success: true, message: 'Settings saved.', data: db.settings };

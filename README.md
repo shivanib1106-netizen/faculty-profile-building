@@ -27,6 +27,7 @@ in-browser mock backend for UI review.
 - [Authentication and sessions](#authentication-and-sessions)
 - [Design system](#design-system)
 - [API contract](#api-contract)
+- [Health checks and monitoring](#health-checks-and-monitoring)
 - [Testing](#testing)
 - [Security notes](#security-notes)
 - [Known limitations](#known-limitations)
@@ -68,7 +69,8 @@ or AI/chatbot integration is used.
 - Unified activity list with search, category, academic-year and status filters.
 - Edit, delete and submit only for `Draft` and `Rejected` activities.
 - Supporting document vault with server-provided upload limits, authenticated
-  downloads and drag-and-drop upload.
+  downloads and drag-and-drop upload. Evidence can be linked to an activity so
+  verified documents count toward the official score.
 - Official/provisional UGC score screen with category-wise breakdown, rule
   codes, caps, eligibility checks, warnings and calculation history — display
   only; the browser never recomputes scores.
@@ -84,9 +86,11 @@ or AI/chatbot integration is used.
   approval/rejection totals and per-faculty score overview.
 - Department faculty directory and full profile modal (qualifications,
   experience, completion, activities, score).
-- Verification queues: all, pending, approved and rejected.
+- Activity verification queues: all, pending, approved and rejected.
 - Approve/reject with mandatory remarks on rejection; supporting document
   download; only `Pending`/`Submitted` items can be decided.
+- Department evidence queue: search and filter supporting documents, verify or
+  reject uploaded documents, and only see evidence from the HOD's department.
 - Department report preview and PDF download.
 
 ### Administrator
@@ -98,14 +102,18 @@ or AI/chatbot integration is used.
 - Department management, academic-year management with a single active year.
 - UGC 2018 Table 2 scoring-rule catalogue (read-only verified values) with
   institutional per-activity maximum/version overrides.
+- Institution-wide evidence queue with the same document search, filtering and
+  verification workflow as the HOD queue.
 - Activity category management (keys and activity types).
 - Audit log viewer with search and action filters.
 - System settings: institution details, registration policy, rejection-remarks
-  policy and upload constraints.
+  policy, upload constraints and the active advisory eligibility profile.
 - Institution-wide report preview and PDF download.
 
 ### Shared
 
+- Public landing page at `/` for signed-out visitors; authenticated users are
+  sent to their role dashboard.
 - Login, registration, forgot password, reset password, change password.
 - Role-aware sidebar and navbar, protected routes, `403` and `404` pages.
 - Global 401 handling that signs the user out once.
@@ -173,6 +181,12 @@ The static output is written to `dist/`. Serve it from any static host or from
 Flask. If the frontend and API are on different origins, configure CORS on the
 backend; if they share an origin, set `VITE_API_BASE_URL=/api`.
 
+For deployment and monitoring preparation, see
+[`DEPLOYMENT_CHECKLIST.md`](DEPLOYMENT_CHECKLIST.md),
+[`UPTIMEROBOT_SETUP.md`](UPTIMEROBOT_SETUP.md) and
+[`HEALTH_CHECK_DOCUMENTATION.md`](HEALTH_CHECK_DOCUMENTATION.md). No public
+deployment or active monitor is assumed by this repository.
+
 ---
 
 ## Environment variables
@@ -208,11 +222,12 @@ MongoDB. It implements:
 - JWT authentication with role guards and token revocation.
 - Faculty profile, qualification and experience CRUD.
 - Category I/II/III activities with HOD verification.
-- Evidence upload/download with validation and verification status.
+- Evidence upload/download with validation, activity linking, and
+  department-scoped HOD or institution-wide administrator verification queues.
 - The UGC 2018 Academic/Research Score engine, calculation history and PDF
   reports.
-- Administrator user, department, academic-year, rule, category and settings
-  management.
+- Administrator user, department, academic-year, rule, category, eligibility
+  profile and settings management.
 
 The frontend expects the routes, payloads, status codes and error format in
 [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md). The scoring rules, caps,
@@ -283,9 +298,11 @@ They are development aids and are not part of the production bundle.
 faculty-profile/
 ├── backend/
 │   ├── app/                    # Flask routes, services, serializers, utils
-│   ├── tests/                  # pytest suites
-│   ├── seed.py                 # MongoDB reference data + demo accounts
-│   ├── run.py
+│   ├── tests/                  # pytest suites (including health checks)
+│   ├── seed.py                 # MongoDB reference data + optional demo accounts
+│   ├── run.py                  # Local development entry point
+│   ├── wsgi.py                 # Production entry point (gunicorn)
+│   ├── Procfile                # PaaS start command
 │   ├── requirements.txt
 │   └── README.md
 ├── docs/
@@ -293,7 +310,8 @@ faculty-profile/
 │   └── UGC_API_CALCULATION_METHODOLOGY.md
 ├── index.html                  # Vite entry (root level)
 ├── public/
-│   └── favicon.svg
+│   ├── favicon.svg
+│   └── _redirects              # Netlify SPA fallback
 ├── scripts/
 │   ├── ui-smoke.mjs            # Route/render/mobile smoke test
 │   └── ui-flows.mjs            # Interaction flow test
@@ -321,6 +339,10 @@ faculty-profile/
 │   ├── utils/helpers.js
 │   ├── App.jsx                 # Route map and role guards
 │   └── main.jsx                # Entry, CSS imports, providers
+├── vercel.json                 # Vercel SPA fallback
+├── UPTIMEROBOT_SETUP.md        # Monitor setup guide
+├── HEALTH_CHECK_DOCUMENTATION.md
+├── DEPLOYMENT_CHECKLIST.md
 └── vite.config.js
 ```
 
@@ -332,6 +354,7 @@ faculty-profile/
 
 | Path | Screen |
 | --- | --- |
+| `/` | Public landing page (signed-out) or role redirect |
 | `/login` | Sign in |
 | `/register` | Faculty self-registration |
 | `/forgot-password` | Request reset link |
@@ -348,19 +371,21 @@ faculty-profile/
 ### HOD (`role = hod`)
 
 `/hod/dashboard`, `/hod/faculty-members`, `/hod/faculty-profiles`,
-`/hod/verification`, `/hod/pending-approvals`, `/hod/approved-activities`,
-`/hod/rejected-activities`, `/hod/reports`, `/hod/notifications`.
+`/hod/verification`, `/hod/documents`, `/hod/pending-approvals`,
+`/hod/approved-activities`, `/hod/rejected-activities`, `/hod/reports`,
+`/hod/notifications`.
 
 ### Admin (`role = admin`)
 
-`/admin/dashboard`, `/admin/users`, `/admin/faculty`, `/admin/departments`,
-`/admin/academic-years`, `/admin/scoring-rules`, `/admin/categories`,
-`/admin/reports`, `/admin/audit-logs`, `/admin/settings`,
+`/admin/dashboard`, `/admin/users`, `/admin/faculty`, `/admin/documents`,
+`/admin/departments`, `/admin/academic-years`, `/admin/scoring-rules`,
+`/admin/categories`, `/admin/reports`, `/admin/audit-logs`, `/admin/settings`,
 `/admin/notifications`.
 
-Unauthenticated users are redirected to `/login`; authenticated users who open
-a route outside their role see `/403`. `/` and `/dashboard` redirect to the
-correct role home.
+Unauthenticated users are redirected to `/login` from protected routes; signed
+out visitors see the public landing page at `/`. Authenticated users who open a
+route outside their role see `/403`. `/` and `/dashboard` redirect authenticated
+users to the correct role home.
 
 ---
 
@@ -415,18 +440,42 @@ real backend.
 
 ---
 
+## Health checks and monitoring
+
+The Flask backend has two unauthenticated endpoints for operations:
+
+| Endpoint | Purpose | Expected success |
+| --- | --- | --- |
+| `GET /health` | Lightweight liveness check for UptimeRobot; does not touch MongoDB | `200` `{"status":"healthy","service":"Faculty Profile Builder API"}` |
+| `GET /health/ready` | Separate MongoDB readiness check | `200` when connected, `503` when not |
+
+The deployed system is designed for two independent UptimeRobot HTTP(s)
+monitors: the public React URL and the Flask `/health` URL, every 5 minutes,
+expecting HTTP 200. Public URLs are placeholders until deployment; monitoring
+is **not active** yet. See [`HEALTH_CHECK_DOCUMENTATION.md`](HEALTH_CHECK_DOCUMENTATION.md)
+and [`UPTIMEROBOT_SETUP.md`](UPTIMEROBOT_SETUP.md).
+
+Production uses `backend/wsgi.py` with gunicorn (`backend/Procfile`).
+`ProductionConfig` disables automatic demo seeding, fails closed on CORS, and
+requires strong `SECRET_KEY`/`JWT_SECRET_KEY` values. Create the first
+administrator with `flask --app wsgi create-admin`; see
+[`DEPLOYMENT_CHECKLIST.md`](DEPLOYMENT_CHECKLIST.md).
+
+---
+
 ## Testing
 
 ### Backend
 
 ```bash
 cd backend
-python -m pytest          # 65 tests; uses local MongoDB or MONGO_MOCK=1
+python -m pytest          # 77 tests; uses local MongoDB or MONGO_MOCK=1
 ```
 
 The backend suite covers authentication, profile CRUD, activities, HOD
-verification, documents, the UGC calculator, scores/history, reports, admin
-routes, role guards and token handling.
+verification, document verification queues, the UGC calculator, scores/history
+scoping, reports, admin routes, role guards, token handling, health/readiness
+probes and the production-safe `create-admin` command.
 
 ### Frontend
 
@@ -438,12 +487,14 @@ npm run test:flows            # create/submit/approve/create-user interaction pa
 
 The smoke tests check:
 
+- The signed-out landing page at `/`.
 - Login for all three roles.
-- Every role route renders the layout, contains content and shows no error
-  banner or console error.
+- Every role route (including both document-verification queues) renders the
+  layout, contains content and shows no error banner or console error.
 - No horizontal page overflow at 1440 px or 390 px.
 - Faculty can create a draft and submit it.
 - HOD can approve a pending activity with remarks.
+- HOD and admin can verify pending evidence documents.
 - Admin can create a user account.
 
 Run them against demo mode (`VITE_USE_MOCK=true`) with the dev server running.

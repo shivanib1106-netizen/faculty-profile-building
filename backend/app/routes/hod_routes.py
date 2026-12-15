@@ -15,6 +15,11 @@ from app.serializers import (
 )
 from app.services.activity_service import apply_activity_filters, resolve_year
 from app.services.calculation_service import dashboard_score, get_settings
+from app.services.document_service import (
+    apply_document_verification,
+    build_document_query,
+    document_context,
+)
 from app.services.reports import build_department_report, render_pdf
 from app.utils.activity_log import notify, write_audit
 from app.utils.auth import current_user, lookup_department, role_required
@@ -84,6 +89,21 @@ def summary():
         reverse=True,
     )[:6]
 
+    document_counts = {
+        "pendingDocuments": 0,
+        "verifiedDocuments": 0,
+        "rejectedDocuments": 0,
+    }
+    if faculty_ids:
+        for status, key in (
+            ("Pending", "pendingDocuments"),
+            ("Verified", "verifiedDocuments"),
+            ("Rejected", "rejectedDocuments"),
+        ):
+            document_counts[key] = db.documents.count_documents(
+                {"faculty_id": {"$in": faculty_ids}, "verification_status": status}
+            )
+
     overview = []
     for member in faculty:
         member_activities = [item for item in activities if item.get("faculty_id") == member["_id"]]
@@ -117,6 +137,7 @@ def summary():
             "pendingVerification": count("Pending"),
             "approvedActivities": count("Approved"),
             "rejectedActivities": count("Rejected"),
+            **document_counts,
             "recentSubmissions": [activity_dict(item, db) for item in recent],
             "facultyScoreOverview": overview,
         }
@@ -238,6 +259,52 @@ def faculty_scores(faculty_id):
     from app.routes.score_routes import score_for_faculty
 
     return jsonify(score_for_faculty(faculty, request.args.get("academicYear")))
+
+
+@hod_bp.get("/documents")
+@jwt_required()
+@role_required("hod")
+def department_documents():
+    user = current_user()
+    department = _department_or_error(user)
+    db = get_db()
+    faculty_ids = _dept_faculty_ids(department["_id"])
+    query = build_document_query(
+        db,
+        request.args,
+        base={"faculty_id": {"$in": faculty_ids}},
+        faculty_scope=faculty_ids,
+    )
+    documents = list(
+        db.documents.find(query).sort([("upload_date", -1), ("_id", -1)]).limit(500)
+    )
+    return jsonify([document_context(document, db) for document in documents])
+
+
+@hod_bp.put("/documents/<document_id>/verify")
+@jwt_required()
+@role_required("hod")
+def verify_department_document(document_id):
+    user = current_user()
+    department = _department_or_error(user)
+    db = get_db()
+    try:
+        document = db.documents.find_one({"_id": ObjectId(str(document_id))})
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError("Invalid document id.") from exc
+    if not document:
+        raise NotFoundError("Document not found.")
+    owner = db.users.find_one({"_id": document.get("faculty_id")})
+    if not owner or owner.get("department_id") != department["_id"]:
+        raise ForbiddenError("This document belongs to another department.")
+    data = json_body()
+    updated = apply_document_verification(
+        document, user, data.get("status"), data.get("remarks")
+    )
+    return success(
+        document_context(updated, db),
+        f"Document {str(updated.get('verification_status')).lower()} successfully.",
+    )
 
 
 @hod_bp.get("/verifications")

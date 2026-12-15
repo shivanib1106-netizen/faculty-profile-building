@@ -160,7 +160,12 @@ export const FacultyDashboard = () => {
                 <div key={cat.key} className="score-category-chip">
                   <div className="score-chip-category">{cat.key.toUpperCase()}</div>
                   <div className="score-chip-score">{cat.finalScore} pts</div>
-                  <div className="score-chip-limit">Limit: {cat.applicableCap} pts</div>
+                  <div className="score-chip-limit">
+                    {Number.isFinite(Number(cat.applicableCap)) &&
+                    Number(cat.applicableCap) > 0
+                      ? `Limit: ${cat.applicableCap} pts`
+                      : 'No prescribed limit'}
+                  </div>
                 </div>
               ))}
             </div>
@@ -168,23 +173,28 @@ export const FacultyDashboard = () => {
 
           {/* Category Progress Breakdown */}
           {categories.map((cat) => {
-            const cap = Number(cat.applicableCap) || 0;
-            const pct = cap
+            const cap = Number(cat.applicableCap);
+            const hasCap = Number.isFinite(cap) && cap > 0;
+            const pct = hasCap
               ? Math.min(100, Math.round((Number(cat.finalScore) || 0) / cap * 100))
-              : 0;
+              : null;
             return (
               <div key={cat.key} className="category-score-row">
                 <div className="category-score-row-header">
                   <span className="category-score-name">{cat.title}</span>
                   <span className="category-score-value">
-                    {cat.finalScore} / {cat.applicableCap} ({pct}%)
+                    {hasCap
+                      ? `${cat.finalScore} / ${cat.applicableCap} (${pct}%)`
+                      : `${cat.finalScore} pts — no prescribed cap`}
                   </span>
                 </div>
-                <div className="progress-bar-track">
-                  <div
-                    className={`progress-bar-fill ${getPercentageClass(pct)}`}
-                  ></div>
-                </div>
+                {hasCap && (
+                  <div className="progress-bar-track">
+                    <div
+                      className={`progress-bar-fill ${getPercentageClass(pct)}`}
+                    ></div>
+                  </div>
+                )}
               </div>
             );
           })}

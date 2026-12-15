@@ -36,6 +36,7 @@ backend/
 ├── app/
 │   ├── db.py                    # Mongo client, database access, indexes
 │   ├── config.py                # Environment-driven configuration
+│   ├── cli.py                   # create-admin operational command
 │   ├── extensions.py            # JWT and CORS instances
 │   ├── errors.py                # ApiError / ValidationError / 403 / 404 / 409
 │   ├── serializers.py           # Canonical JSON consumed by React
@@ -49,18 +50,22 @@ backend/
 │   │   ├── admin_routes.py
 │   │   ├── report_routes.py
 │   │   ├── notification_routes.py
-│   │   └── reference_routes.py
+│   │   ├── reference_routes.py
+│   │   └── health_routes.py     # Public liveness and database readiness
 │   ├── services/
 │   │   ├── ugc_rules.py         # Verified UGC 2018 Table 2 catalogue
 │   │   ├── ugc_calculator.py    # Pure scoring engine
 │   │   ├── calculation_service.py
 │   │   ├── activity_service.py
+│   │   ├── document_service.py  # Shared document filters/verification
 │   │   └── reports.py
 │   └── utils/                   # Auth, helpers, files, audit, responses
 ├── tests/                       # pytest suites
 ├── uploads/                     # Local evidence storage (git-ignored)
 ├── requirements.txt
 ├── run.py
+├── wsgi.py                      # Production entry point (gunicorn)
+├── Procfile                     # gunicorn start command for PaaS hosts
 ├── seed.py
 ├── pytest.ini
 └── .env.example
@@ -109,11 +114,14 @@ python run.py
 The API runs at `http://127.0.0.1:5000`, with health and docs endpoints:
 
 - `GET /` — service metadata
-- `GET /health` — MongoDB connectivity
+- `GET /health` — public, lightweight liveness check (no MongoDB call)
+- `GET /health/ready` — public MongoDB readiness check (`503` if disconnected)
 - `GET /api/docs` — generated endpoint list
 
 Development startup also seeds automatically when the database is empty
-(`AUTO_SEED=true`).
+(`AUTO_SEED=true`). In production, automatic seeding is disabled; run
+`flask --app wsgi seed-db --no-demo` once for reference data and
+`flask --app wsgi create-admin` for the first administrator.
 
 ### 3.5 Demo accounts
 
@@ -165,8 +173,10 @@ server.
 ### HOD
 
 - Department summary and faculty directory.
-- Verification queue; approve or reject pending activities.
-- Rejection requires remarks.
+- Activity verification queue; approve or reject pending activities.
+- Department evidence queue; verify or reject supporting documents with the same
+  rules that administrators use.
+- Rejection requires remarks for activities and documents.
 - Department faculty scores and department reports/PDFs.
 - Cross-department access is rejected with `403`.
 
@@ -175,8 +185,11 @@ server.
 - Users, roles, departments, academic years and a single active year.
 - Verified UGC scoring-rule catalogue (versioned).
 - Activity categories and optional institutional category caps.
-- Settings, audit logs, institution-wide reports.
-- Administrators can calculate scores for any faculty member.
+- Institution-wide document verification queue.
+- Settings (including the active advisory eligibility profile), audit logs and
+  institution-wide reports.
+- Administrators can calculate scores for any faculty member and may override
+  the active eligibility profile for a single calculation.
 
 State rules enforced by the API:
 
@@ -216,8 +229,12 @@ Score endpoints:
 | `GET` | `/api/scores` | Latest official score or provisional preview |
 | `GET` | `/api/scores/category/{key}` | `cat1`, `cat2` or `cat3` |
 | `POST` | `/api/scores/calculate` | Persist a calculation |
-| `GET` | `/api/scores/history` | Calculation history |
+| `GET` | `/api/scores/history` | Calculation history (role-scoped) |
 | `GET` | `/api/scores/history/{id}` | Full breakdown |
+
+`POST /api/scores/calculate` accepts `facultyId` from HODs/admins and a
+`profileId` override from administrators only. History requests are limited to
+the caller's own records or, for HODs, faculty in their department.
 
 Reports are generated server-side and never calculated by the browser.
 
@@ -234,6 +251,11 @@ Reports are generated server-side and never calculated by the browser.
 - Downloads require a bearer token. Owners, the department HOD and
   administrators may download; other users receive `403`.
 - Verification status: `Pending`, `Verified` or `Rejected`.
+- Uploads may include an optional `activityId` so the evidence is attached to a
+  specific activity and can satisfy official-score evidence gating.
+- HODs verify department evidence with `GET/PUT /api/hod/documents…`;
+  administrators use `GET/PUT /api/admin/documents…`. Rejection requires
+  remarks, and every decision notifies the owner and writes an audit entry.
 
 ---
 
@@ -247,14 +269,19 @@ python -m pytest
 
 The suite covers:
 
+- Health/liveness and database readiness endpoints, including failure behavior.
+- The production-safe `create-admin` command.
 - Authentication, registration, password reset and token revocation.
 - Faculty profile, qualification and experience CRUD.
 - Activity creation, filtering, state transitions and ownership.
-- HOD verification and cross-department guards.
-- Document upload/download/delete, type validation and access control.
+- HOD activity verification and cross-department guards.
+- Document upload/download/delete, type validation, access control, activity
+  linking, and HOD/admin verification queues (including cross-department and
+  rejection-remarks cases).
 - UGC calculator unit tests: rules, impact factor, shares, caps, evidence
   gating, eligibility and category limits.
-- Score calculation/history and PDF reports.
+- Score calculation/history (including HOD department scoping and the admin
+  eligibility-profile override) and PDF reports.
 - Admin user/reference/settings/report flows.
 - Role guards, missing/invalid/expired tokens and password-hash leakage.
 
@@ -271,7 +298,34 @@ MONGODB_TEST_DB=faculty_profile_builder_test python -m pytest
 
 ---
 
-## 9. Security notes
+## 9. Production deployment
+
+- Set `FLASK_ENV=production`.
+- Set long random `SECRET_KEY` and `JWT_SECRET_KEY` values. Startup intentionally
+  fails if they are missing, weak or still the development defaults.
+- Set `CORS_ORIGINS` to the exact public frontend origin(s); production fails
+  closed when the list is empty.
+- Set `AUTO_SEED=false` (production ignores it anyway) and `FLASK_DEBUG=false`.
+- Point `UPLOAD_FOLDER` at persistent storage; container-local files are lost on
+  redeploy.
+- Run gunicorn from the `backend/` directory with the included `Procfile`:
+
+  ```text
+  gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 60
+  ```
+
+- Use the platform health-check path `/health`.
+- Seed reference data once with `flask --app wsgi seed-db --no-demo`, then create
+  the first administrator with `flask --app wsgi create-admin`.
+- Never run `seed-db --demo` in production: it creates accounts with the public
+  demo password.
+
+Full instructions: [`../DEPLOYMENT_CHECKLIST.md`](../DEPLOYMENT_CHECKLIST.md) and
+[`../UPTIMEROBOT_SETUP.md`](../UPTIMEROBOT_SETUP.md).
+
+---
+
+## 10. Security notes
 
 - All protected routes require a valid JWT and enforce roles server-side.
 - Logout writes the token identifier to the `token_blocklist` collection.
@@ -281,12 +335,15 @@ MONGODB_TEST_DB=faculty_profile_builder_test python -m pytest
   routes.
 - Set long random `SECRET_KEY` and `JWT_SECRET_KEY` values in production.
 - Set `AUTO_SEED=false` and `FLASK_DEBUG=false` in production.
+- Never run the seeder with `--demo` on a public deployment.
 - Serve the API over HTTPS and restrict `CORS_ORIGINS` to trusted origins.
 - MongoDB should require authentication and network restrictions in production.
+- Health endpoints are public by design and must never expose secrets or
+  database details.
 
 ---
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |

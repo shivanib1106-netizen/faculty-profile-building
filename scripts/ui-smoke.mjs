@@ -39,6 +39,7 @@ const ACCOUNTS = [
       '/hod/faculty-members',
       '/hod/faculty-profiles',
       '/hod/verification',
+      '/hod/documents',
       '/hod/pending-approvals',
       '/hod/approved-activities',
       '/hod/rejected-activities',
@@ -56,6 +57,7 @@ const ACCOUNTS = [
       '/admin/faculty',
       '/admin/departments',
       '/admin/academic-years',
+      '/admin/documents',
       '/admin/scoring-rules',
       '/admin/categories',
       '/admin/reports',
@@ -76,6 +78,29 @@ const run = async () => {
   });
 
   const failures = [];
+
+  // Signed-out visitors should see the public landing page at /.
+  {
+    const context = await browser.createBrowserContext();
+    const page = await context.newPage();
+    await page.setViewport({ width: 1440, height: 900 });
+    try {
+      await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.landing-page', { timeout: 20000 });
+      const state = await page.evaluate(() => ({
+        path: window.location.pathname,
+        hasSignIn: Boolean(document.querySelector('a[href="/login"]')),
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+      }));
+      if (state.path !== '/') failures.push(`public landing: redirected to ${state.path}`);
+      if (!state.hasSignIn) failures.push('public landing: no sign-in link');
+      if (state.overflow > 2) failures.push(`public landing: horizontal overflow ${state.overflow}px`);
+      console.log('PASS public landing page');
+    } catch (error) {
+      failures.push(`public landing: ${error.message}`);
+    }
+    await context.close();
+  }
 
   for (const account of ACCOUNTS) {
     const context = await browser.createBrowserContext();

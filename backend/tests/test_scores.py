@@ -207,6 +207,54 @@ def test_calculation_history_visibility(client, faculty_headers, hod_headers, ye
     assert response.status_code == 422
 
 
+def test_hod_score_history_is_department_scoped(client, hod_headers, admin_headers):
+    outside = _me(client, headers(client, "faculty3@college.edu"))
+
+    response = client.get(
+        f"/api/scores/history?facultyId={outside['id']}", headers=hod_headers
+    )
+    assert response.status_code == 403
+
+    response = client.get(
+        f"/api/scores/history?facultyId={outside['id']}", headers=admin_headers
+    )
+    assert response.status_code == 200
+
+    response = client.get("/api/scores/history?facultyId=not-an-id", headers=hod_headers)
+    assert response.status_code == 422
+
+
+def test_admin_can_choose_eligibility_profile_for_calculation(
+    client, faculty_headers, admin_headers, year_label
+):
+    faculty = _me(client, faculty_headers)
+    response = client.post(
+        "/api/scores/calculate",
+        headers=faculty_headers,
+        json={
+            "calculationType": "VERIFIED_ONLY",
+            "academicYear": year_label,
+            "profileId": "cas-professor",
+        },
+    )
+    assert response.status_code == 422
+
+    response = client.post(
+        "/api/scores/calculate",
+        headers=admin_headers,
+        json={
+            "calculationType": "VERIFIED_ONLY",
+            "academicYear": year_label,
+            "facultyId": faculty["id"],
+            "profileId": "cas-professor",
+        },
+    )
+    assert response.status_code == 201, response.get_json()
+    payload = response.get_json()["data"]
+    assert payload["profileId"] == "cas-professor"
+    assert payload["eligibility"]["profile_id"] == "cas-professor"
+
+
 def test_faculty_report_preview_and_pdf(client, faculty_headers):
     response = client.get(
         "/api/reports/preview?type=faculty-api", headers=faculty_headers

@@ -329,6 +329,8 @@ export const demoActivities = [
 export const demoDocuments = [
   {
     id: 1,
+    facultyId: 1,
+    activityId: 101,
     title: 'Ph.D. Degree Certificate',
     category: 'Educational Qualification',
     fileName: 'PhD_Degree_Certificate_IITB.pdf',
@@ -336,9 +338,12 @@ export const demoDocuments = [
     fileType: 'application/pdf',
     uploadDate: '2026-08-15',
     status: 'Verified',
+    remarks: '',
   },
   {
     id: 2,
+    facultyId: 1,
+    activityId: 107,
     title: 'IEEE Journal Paper Final Proof',
     category: 'Research Publication',
     fileName: 'IEEE_Plant_Disease_Detection.pdf',
@@ -346,9 +351,12 @@ export const demoDocuments = [
     fileType: 'application/pdf',
     uploadDate: '2026-10-05',
     status: 'Pending',
+    remarks: '',
   },
   {
     id: 3,
+    facultyId: 1,
+    activityId: 103,
     title: 'AICTE ATAL FDP Certificate',
     category: 'Professional Development',
     fileName: 'ATAL_FDP_Certificate.pdf',
@@ -356,9 +364,12 @@ export const demoDocuments = [
     fileType: 'application/pdf',
     uploadDate: '2026-10-20',
     status: 'Verified',
+    remarks: '',
   },
   {
     id: 4,
+    facultyId: 1,
+    activityId: 102,
     title: 'Relieving & Experience Letter',
     category: 'Work Experience',
     fileName: 'Relieving_Order_StateUniv.pdf',
@@ -366,6 +377,7 @@ export const demoDocuments = [
     fileType: 'application/pdf',
     uploadDate: '2026-08-10',
     status: 'Verified',
+    remarks: '',
   },
 ];
 
@@ -514,6 +526,71 @@ export const demoAuditLogs = [
   { id: 5, actor: 'Admin Officer', action: 'Academic Year Activated', target: '2026-2027', ipAddress: '10.0.4.18', timestamp: '2026-07-01T08:45:00' },
 ];
 
+export const demoEligibilityProfiles = [
+  {
+    id: 'direct-associate-professor',
+    label: 'Direct recruitment - Associate Professor',
+    cadre: 'Associate Professor',
+    minResearchScore: 75,
+    minPublications: 7,
+    minCategories: 3,
+    verificationStatus: 'verified',
+    sourceReference: 'UGC Regulations 2018, Associate Professor eligibility, Appendix II Table 2',
+  },
+  {
+    id: 'direct-professor',
+    label: 'Direct recruitment - Professor',
+    cadre: 'Professor',
+    minResearchScore: 120,
+    minPublications: 10,
+    minCategories: 3,
+    verificationStatus: 'verified',
+    sourceReference: 'UGC Regulations 2018, Professor eligibility, Appendix II Table 2',
+  },
+  {
+    id: 'cas-professor',
+    label: 'CAS promotion - Associate Professor to Professor',
+    cadre: 'Professor',
+    minResearchScore: 110,
+    minPublications: 10,
+    minCategories: 3,
+    verificationStatus: 'verified',
+    sourceReference: 'UGC Regulations 2018, CAS Clause IV (Academic Level 13A to 14); 110 research score',
+  },
+  {
+    id: 'college-principal',
+    label: "College Principal / Professor's Grade",
+    cadre: 'Principal',
+    minResearchScore: 110,
+    minPublications: 10,
+    minCategories: 3,
+    verificationStatus: 'verified',
+    sourceReference: 'UGC Regulations 2018, CAS Clause V (College Principal)',
+  },
+  {
+    id: 'cas-associate-professor',
+    label: 'CAS promotion - Assistant Professor (Selection Grade) to Associate Professor',
+    cadre: 'Associate Professor',
+    minResearchScore: null,
+    minPublications: null,
+    minCategories: 3,
+    verificationStatus: 'advisory',
+    sourceReference:
+      'UGC Regulations 2018, CAS Clause III. No numeric research-score threshold is prescribed in this clause; the selection committee applies institutional criteria and Table 1 grading.',
+  },
+  {
+    id: 'institutional-review',
+    label: 'Institutional review (no prescribed minimum)',
+    cadre: 'Any',
+    minResearchScore: null,
+    minPublications: null,
+    minCategories: 3,
+    verificationStatus: 'advisory',
+    sourceReference:
+      'Institution-defined review; the UGC 2018 Table 2 calculation and its notes still apply.',
+  },
+];
+
 export const demoSettings = {
   institutionName: 'College of Engineering & Technology',
   supportEmail: 'api-cell@college.edu',
@@ -521,7 +598,12 @@ export const demoSettings = {
   requireHodRemarksOnRejection: true,
   maxUploadSizeMb: 10,
   allowedFileTypes: ['pdf', 'jpg', 'jpeg', 'png'],
-  scoringRuleVersion: 'UGC-CAS-2018-v2',
+  scoringRuleVersion: 'UGC-2018-ARS-v1.0',
+  activeFrameworkId: 'ugc-2018-ars',
+  frameworkName: 'UGC 2018 Academic/Research Score',
+  activeProfileId: 'institutional-review',
+  activeProfileLabel: 'Institutional review (no prescribed minimum)',
+  eligibilityProfiles: demoEligibilityProfiles,
 };
 
 export const demoUploadConfig = {
